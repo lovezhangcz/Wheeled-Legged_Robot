@@ -1,7 +1,7 @@
 # 桌面双轮足机器人 · 局域网 OTA 升级工程说明
 
 > 建立日期：2026-12-26
-> 目标：电脑与机器人在**同一局域网（同一路由器 2.4GHz）**下，用浏览器上传 `.bin` 完成软件升级。
+> 目标：电脑与机器人在**同一局域网**下，用脚本或浏览器上传 APP 镜像。机器人连接 2.4 GHz，电脑可以使用同一局域网的 5 GHz 或有线连接。
 > 工程位置：`codework/boot/`（常驻引导升级器）、`codework/app/`（机器人应用固件）、`codework/partitions.csv`（共用分区表）。
 
 ## 1. 架构与分区布局
@@ -12,8 +12,8 @@ ESP32-S3 的二级 bootloader 根据 `otadata` 决定启动哪个 app 分区。�
 |---|---|---|---|---|
 | `nvs` | data/nvs | `0x9000` | 20KB | Preferences：共享 WiFi/OTA 配置、PID 参数、回滚槽位 |
 | `otadata` | data/ota | `0xE000` | 8KB | 记录当前启动的 app 分区 |
-| `factory` | app/factory | `0x10000` | 2MB | **BOOT 工程**（Web 配网 + 固件上传 + 槽位切换 + 回滚，实测 1,612,432 B） |
-| `ota_0` | app/ota_0 | `0x210000` | 2176KB | APP 槽位 A（实测 1,756,176 B） |
+| `factory` | app/factory | `0x10000` | 2MB | **BOOT 工程**（Web 配网 + 固件上传 + 槽位切换 + 回滚，实测 1,619,248 B） |
+| `ota_0` | app/ota_0 | `0x210000` | 2176KB | APP 槽位 A（实测 1,758,896 B） |
 | `ota_1` | app/ota_1 | `0x430000` | 2176KB | APP 槽位 B |
 | `spiffs` | data/spiffs | `0x650000` | 1600KB | 预留（音频资源/日志） |
 | `coredump` | data/coredump | `0x7E0000` | 128KB | 崩溃转储 |
@@ -91,12 +91,12 @@ APP 工程用 PlatformIO 时，先把 `code_ref/库文件/` 的 4 个 zip 解压
 
 1. 机器人**断电或平放**，数据 Type-C 线接主控板丝印 `UART` 的口（不是 `USB` 口，也不是底板「语音下载接口」4Pin 排针）；
 2. 选好自定义分区表，打开 `boot/boot.ino`，编译并上传（烧到 `factory / 0x10000`）；
-3. 未配网时 BOOT 默认开启 BLE。稳定供电后，在 BOOT 运行时短按板载 BOOT 键打开 WiFi 热点。打开串口监视器（115200），会看到 `ZHX_Robot_Boot / 12345678` 的配网 AP 和默认鉴权账号 `admin / 12345678`；
-4. 手机或电脑连上该 AP，浏览器访问 `http://192.168.4.1/`，输入 `admin / 12345678`；
-5. 在「局域网/OTA 配网」填写家里路由器的 **2.4GHz** SSID/密码、OTA 登录密码（务必改掉默认）、静态 IP（需与路由器同网段，默认 `192.168.1.200`）、网关/掩码/DNS，保存后重启；
-6. 之后 BOOT 会连上路由器，串口打印 IP（如 `192.168.1.200`）和 `http://wheelrobot.local/`。
+3. 未配网时 BOOT 默认开启 BLE。稳定供电后，在 `codework` 目录运行 `py tools/wifi_setup.py`，通过蓝牙输入 2.4 GHz Wi-Fi 名称和密码。连接成功后，机器人保存网络并显示 DHCP 地址。以后的 BOOT 自动回连。多台同名设备需加 `--address`。
+4. 如需网页配网，在未连上路由器的 BOOT 中短按板载 BOOT 键，电脑连接 `ZHX_Robot_Boot` 热点（初始密码 `12345678`），打开 `http://192.168.4.1/`。默认登录为 `admin / 12345678`。网页可修改 OTA 账号或使用同网段静态 IP，密码框留空保留原值。
 
 ## 4. 日常升级流程
+
+脚本升级详见 [BLE 配网与升级闭环说明](03-BLE升级闭环说明.md) 第 4.3 节。以下是正式 APP 的浏览器操作。
 
 1. 电脑编译 `app/` 得到 `firmware.bin`（PlatformIO 在 `app/.pio/build/esp32s3/firmware.bin`；Arduino IDE 用「项目 → 导出已编译的二进制文件」）。
 2. 将机器人**平放、支起或断电**，避免失稳。

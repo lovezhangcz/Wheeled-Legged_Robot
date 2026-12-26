@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""BLE 升级闭环脚本（无需路由器，电脑 <-> ESP32-S3 直连）
+"""BLE 升级闭环脚本（默认蓝牙直连，可选 Wi-Fi 传输固件）
 
 依赖：pip install bleak
 用法：
   python tools/ble_loop.py scan
   python tools/ble_loop.py probe
+  python tools/ble_loop.py wifi --ssid "2.4 GHz 网络名称"
+  python tools/ble_loop.py flash --transport wifi --firmware firmware/app_maintenance.bin
   python tools/ble_loop.py flash --firmware app/.pio/build/esp32s3/firmware.bin
   python tools/ble_loop.py telemetry --seconds 3
   python tools/ble_loop.py config
@@ -19,7 +21,9 @@ GATT 服务（兼容原厂 NUS）：
 """
 import argparse
 import asyncio
-import hashlib
+import getpass
+import ipaddress
+import os
 import json
 import math
 import struct
@@ -27,7 +31,11 @@ import sys
 import time
 import zlib
 from contextlib import asynccontextmanager, suppress
-from pathlib import Path
+
+if __package__:
+    from .ota_image import read_image, verify_app
+else:
+    from ota_image import read_image, verify_app
 
 try:
     from bleak import BleakClient, BleakScanner
@@ -42,14 +50,14 @@ TX_UUID      = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"
 FW_UUID      = "6E400004-B5A3-F393-E0A9-E50E24DCCA9E"
 
 DEFAULT_NAME = "ZHX_TEC"
-DEFAULT_PASS = "12345678"
+DEFAULT_PASS = os.environ.get("ROBOT_PASS", "12345678")
 
 
 class BleRobot:
     def __init__(self, client, password=DEFAULT_PASS):
         self.client = client
         self.password = password
-        self.rx_buf = ""
+        self.rx_buf = b""
         self.queue = asyncio.Queue()
         self.authed = False
 
@@ -72,10 +80,9 @@ class BleRobot:
             pass
 
     def _on_notify(self, _char, data):
-        text = data.decode("utf-8", "replace") if isinstance(data, (bytes, bytearray)) else str(data)
-        self.rx_buf += text
-        while "\n" in self.rx_buf:
-            line, self.rx_buf = self.rx_buf.split("\n", 1)
+        self.rx_buf += bytes(data)
+        while b"\n" in self.rx_buf:
+            line, self.rx_buf = self.rx_buf.split(b"\n", 1)
             line = line.strip()
             if not line:
                 continue
@@ -90,7 +97,7 @@ class BleRobot:
         return max(20, min(mtu - 3, 500))
 
     async def send(self, obj):
-        payload = (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
+        payload = (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         for i in range(0, len(payload), self.chunk_size):
             await asyncio.wait_for(self.client.write_gatt_char(
                 RX_UUID, payload[i:i + self.chunk_size], response=True), 10)
@@ -175,17 +182,6 @@ class BleRobot:
         return result
 
 
-def read_image(path):
-    image = Path(path).read_bytes()
-    if (not 288 <= len(image) <= 0x220000 or image[0] != 0xE9
-            or image[12:14] != b"\x09\x00" or image[32:36] != b"\x32\x54\xcd\xab"
-            or image[23] != 1 or hashlib.sha256(image[:-32]).digest() != image[-32:]):
-        raise ValueError("需要带有效 SHA-256 的 ESP32-S3 APP 镜像，不能使用合并镜像")
-    if b'"ota_proto":2,"flash_mode":"dio"' not in image:
-        raise ValueError("缺少 APP 的 BLE OTA v2 标识，请勿刷入 BOOT 或旧 APP")
-    return image
-
-
 async def find_device(name=DEFAULT_NAME, timeout=20.0, address=None):
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
@@ -254,13 +250,18 @@ async def cmd_probe(args):
     return 0
 
 
-async def push_image(bot, status, image, source):
+def update_target(status, source):
     target = status.get("target")
     offsets = {"ota_0": 0x210000, "ota_1": 0x430000}
     if (status.get("proto") != 2 or status.get("running") != "factory"
             or target not in offsets or status.get("offset") != offsets[target]
             or target == source or target == status.get("last_app")):
         raise RuntimeError(f"需要新版 factory BOOT 和非当前目标槽 {status}")
+    return target
+
+
+async def push_image(bot, status, image, source):
+    target = update_target(status, source)
     print(f"BOOT -> {target}", flush=True)
     try:
         await bot.flash(image)
@@ -272,32 +273,97 @@ async def push_image(bot, status, image, source):
     return target
 
 
-def verify_app(status, target, image):
-    if (status.get("role") != "app" or status.get("ota_proto") != 2
-            or status.get("running") != target or status.get("next_boot") != target
-            or status.get("sha256") != image[-32:].hex()):
-        raise RuntimeError(f"重启后 APP 分区或镜像不符，预期 {target}，实际 {status}")
+@asynccontextmanager
+async def boot_connection(args, previous=None, image=None):
+    async with connection(args) as (bot, status):
+        if previous:
+            verify_app(status, previous, image)
+        if status["role"] == "boot":
+            yield bot, status, None
+            return
+        source = status["running"]
+        result = await bot.cmd({"cmd": "ota_enter"})
+        if not result.get("ok") or not result.get("reboot"):
+            raise RuntimeError(f"进入 BOOT 失败 {result}")
+    await asyncio.sleep(2.5)
+    async with connection(args, "boot") as (bot, status):
+        yield bot, status, source
+
+
+def wifi_request(ssid, password):
+    if not 1 <= len(ssid.encode()) <= 32 or "\x00" in ssid:
+        raise ValueError("Wi-Fi 名称须为 1 到 32 个 UTF-8 字节")
+    n = len(password.encode())
+    if "\x00" in password or (n and not 8 <= n <= 63 and
+            not (n == 64 and all(c in "0123456789abcdefABCDEF" for c in password))):
+        raise ValueError("Wi-Fi 密码需为 8 到 63 字节或 64 位十六进制，开放网络可留空")
+    return {"cmd": "wifi_set", "ssid": ssid, "pass": password}
+
+
+async def wait_wifi(bot, configuring=False):
+    for _ in range(35):
+        net = await bot.cmd({"cmd": "wifi_status"})
+        if not net.get("ok") or not net.get("boot_id"):
+            raise RuntimeError("BOOT 不支持 Wi-Fi 配网，请先更新 factory")
+        if configuring and net.get("result") in ("connect_failed", "save_failed"):
+            raise RuntimeError("连接或保存失败，请检查 2.4 GHz 网络名称、密码和信号")
+        if net.get("connected") and net.get("saved") and (not configuring or net["result"] == "saved"):
+            ip = ipaddress.IPv4Address(net["ip"])
+            if ip.is_unspecified or ip.is_loopback or ip.is_multicast or int(ip) == 0xffffffff:
+                raise RuntimeError("设备未取得有效的局域网地址")
+            return net
+        if not configuring and not net.get("saved"):
+            raise RuntimeError("尚未保存 Wi-Fi，请先运行 wifi 配网")
+        await asyncio.sleep(0.8)
+    raise TimeoutError("BOOT 等待局域网连接超时，BLE 仍可用于重新配网")
+
+
+async def provision(args, ssid, password):
+    request = wifi_request(ssid, password)
+    async with boot_connection(args) as (bot, status, _):
+        if status.get("lan_ota") != 1:
+            raise RuntimeError("请先更新支持局域网升级的 BOOT")
+        result = await bot.cmd(request, timeout=10)
+        if not result.get("ok") or result.get("action") != "wifi_set":
+            raise RuntimeError("BOOT 拒绝配网，请确认设备空闲")
+        return await wait_wifi(bot, configuring=True)
+
+
+async def cmd_wifi(args):
+    if args.ssid is None:
+        async with boot_connection(args) as (bot, _, _):
+            net = await wait_wifi(bot)
+    else:
+        password = "" if args.open_network else getpass.getpass("2.4 GHz Wi-Fi 密码: ")
+        net = await provision(args, args.ssid, password)
+    print(f"BOOT 已连接并保存网络  http://{net['ip']}/")
+    return 0
+
+
+def lan_upload(net, args, image, target):
+    if __package__:
+        from .robot_loop import upload_boot
+    else:
+        from robot_loop import upload_boot
+    return upload_boot(net["ip"], args.user, args.password, image, target, net["boot_id"])
 
 
 async def cmd_flash(args):
     image = read_image(args.firmware)
     previous = None
     for i in range(args.repeat):
-        target = source = None
-        async with connection(args) as (bot, status):
-            print(f"[{i+1}/{args.repeat}] {args.address} 当前 {status['running']}", flush=True)
-            if previous:
-                verify_app(status, previous, image)
-            if status["role"] == "app":
-                source = status["running"]
-                result = await bot.cmd({"cmd": "ota_enter"})
-                if not result.get("ok") or not result.get("reboot"):
-                    raise RuntimeError(f"进入 BOOT 失败 {result}")
+        async with boot_connection(args, previous, image) as (bot, status, source):
+            print(f"[{i+1}/{args.repeat}] {args.address} 当前 {source or 'factory'}", flush=True)
+            if getattr(args, "transport", "ble") == "wifi":
+                target = update_target(status, source)
+                if status.get("lan_ota") != 1:
+                    raise RuntimeError("请先更新支持局域网升级的 BOOT")
+                net = await wait_wifi(bot)
+                print(f"Wi-Fi {net['ip']} -> {target}  {len(image)} 字节", flush=True)
+                started = time.monotonic()
+                await asyncio.to_thread(lan_upload, net, args, image, target)
+                print(f"局域网写入完成，用时 {time.monotonic()-started:.1f}s", flush=True)
             else:
-                target = await push_image(bot, status, image, source)
-        if not target:
-            await asyncio.sleep(2.5)
-            async with connection(args, "boot") as (bot, status):
                 target = await push_image(bot, status, image, source)
         print("等待重启并校验 APP...", flush=True)
         await asyncio.sleep(2.5)
@@ -408,6 +474,7 @@ async def main_async(args):
     return await {
         "scan": cmd_scan,
         "probe": cmd_probe,
+        "wifi": cmd_wifi,
         "flash": cmd_flash,
         "telemetry": cmd_telemetry,
         "config": cmd_config,
@@ -424,7 +491,12 @@ def main():
 
     s = sub.add_parser("scan"); s.add_argument("--timeout", type=float, default=5.0)
     sub.add_parser("probe")
+    w = sub.add_parser("wifi", help="进入 BOOT，配置或查询已保存的 2.4 GHz 网络")
+    w.add_argument("--ssid", help="指定新网络，省略则查询当前局域网地址")
+    w.add_argument("--open-network", action="store_true", help="开放网络，不提示输入密码")
     f = sub.add_parser("flash")
+    f.add_argument("--transport", choices=["ble", "wifi"], default="ble")
+    f.add_argument("--user", default=os.environ.get("ROBOT_USER", "admin"), help="HTTP 登录名")
     f.add_argument("--firmware", required=True)
     f.add_argument("--wait", type=float, default=45.0)
     f.add_argument("--repeat", type=int, default=1, help="连续完整升级及重启校验次数")
@@ -443,6 +515,8 @@ def main():
     u.add_argument("--persist", action="store_true")
 
     args = p.parse_args()
+    if args.action == "wifi" and args.ssid is None and args.open_network:
+        p.error("--open-network 需要指定 --ssid")
     if args.action == "flash" and args.repeat < 1:
         p.error("--repeat 必须大于零")
     try:

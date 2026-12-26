@@ -15,6 +15,7 @@
 #include "ota_common.h"
 #include "boot_flash.h"
 #include "ble_ota.h"
+#include <cJSON.h>
 #if defined(CONFIG_IDF_TARGET_ESP32S3) && !defined(CONFIG_ESPTOOLPY_FLASHMODE_DIO)
 #error "This board needs DIO 80 MHz (FlashMode=dio) for reliable OTA flash reads"
 #endif
@@ -28,6 +29,12 @@ RobotNetConfig netCfg;
 bool hasNetCfg = false;
 bool wifiConnected = false;
 static bool webStarted = false;
+static bool apStarted = false;
+static bool tryingWifi = false;
+static RobotNetConfig candidate;
+static uint32_t wifiSince;
+static const char *wifiResult = "idle";
+static char bootId[17];
 
 // 升级状态
 static esp_ota_handle_t otaHandle = 0;
@@ -68,6 +75,14 @@ static String ipInput(const char *name, const IPAddress &ip) {
   return String("<input type='text' name='") + name + "' value='" + buf + "'>";
 }
 
+static String htmlAttribute(String value) {
+  value.replace("&", "&amp;");
+  value.replace("'", "&#39;");
+  value.replace("<", "&lt;");
+  value.replace(">", "&gt;");
+  return value;
+}
+
 static void handleRoot() {
   if (!otaCheckAuth(server, netCfg)) return;
 
@@ -100,11 +115,11 @@ static void handleRoot() {
   page += "<section><h2>局域网 / OTA 配网</h2>";
   page += "<p><small>ESP32-S3 仅支持 2.4GHz；建议使用静态 IP，使 boot 与 app 保持同一地址。</small></p>";
   page += "<form method='POST' action='/wifi'>";
-  page += "<label>路由器 SSID (2.4G)</label><input type='text' name='ssid' value='" + String(netCfg.ssid) + "'>";
-  page += "<label>路由器密码</label><input type='password' name='pass' value='" + String(netCfg.password) + "'>";
-  page += "<label>OTA 登录用户名</label><input type='text' name='ota_user' value='" + String(netCfg.otaUser) + "'>";
-  page += "<label>OTA 登录密码</label><input type='password' name='ota_pass' value='" + String(netCfg.otaPassword) + "'>";
-  page += "<label>mDNS 主机名</label><input type='text' name='mdns' value='" + String(netCfg.mdnsName) + "'>";
+  page += "<label>路由器 SSID (2.4G)</label><input type='text' name='ssid' value='" + htmlAttribute(netCfg.ssid) + "'>";
+  page += "<label>路由器密码</label><input type='password' name='pass' autocomplete='new-password' placeholder='留空保持不变'>";
+  page += "<label>OTA 登录用户名</label><input type='text' name='ota_user' value='" + htmlAttribute(netCfg.otaUser) + "'>";
+  page += "<label>OTA 登录密码</label><input type='password' name='ota_pass' autocomplete='new-password' placeholder='留空保持不变'>";
+  page += "<label>mDNS 主机名</label><input type='text' name='mdns' value='" + htmlAttribute(netCfg.mdnsName) + "'>";
   page += "<label><input type='checkbox' name='static_ip' value='1'" +
           String(netCfg.useStaticIP ? " checked" : "") + "> 使用静态 IP</label>";
   page += "<label>静态 IP</label>" + ipInput("local_ip", netCfg.localIP);
@@ -127,9 +142,9 @@ static void handleWifiSave() {
   if (!otaCheckAuth(server, netCfg)) return;
 
   strlcpy(netCfg.ssid, server.arg("ssid").c_str(), sizeof(netCfg.ssid));
-  strlcpy(netCfg.password, server.arg("pass").c_str(), sizeof(netCfg.password));
+  if (server.arg("pass").length()) strlcpy(netCfg.password, server.arg("pass").c_str(), sizeof(netCfg.password));
   strlcpy(netCfg.otaUser, server.arg("ota_user").c_str(), sizeof(netCfg.otaUser));
-  strlcpy(netCfg.otaPassword, server.arg("ota_pass").c_str(), sizeof(netCfg.otaPassword));
+  if (server.arg("ota_pass").length()) strlcpy(netCfg.otaPassword, server.arg("ota_pass").c_str(), sizeof(netCfg.otaPassword));
   strlcpy(netCfg.mdnsName, server.arg("mdns").c_str(), sizeof(netCfg.mdnsName));
   netCfg.useStaticIP = server.hasArg("static_ip");
   if (server.hasArg("local_ip")) netCfg.localIP.fromString(server.arg("local_ip").c_str());
@@ -139,8 +154,12 @@ static void handleWifiSave() {
   if (netCfg.otaPassword[0] == '\0') strlcpy(netCfg.otaPassword, OTA_DEFAULT_OTA_PASS, sizeof(netCfg.otaPassword));
   if (netCfg.mdnsName[0] == '\0') strlcpy(netCfg.mdnsName, OTA_DEFAULT_MDNS, sizeof(netCfg.mdnsName));
 
-  otaNetSave(netCfg);
-  hasNetCfg = true;
+  if (!otaNetSave(netCfg)) {
+    otaNetLoad(netCfg);
+    server.send(500, "text/plain", "NVS save failed");
+    return;
+  }
+  hasNetCfg = netCfg.ssid[0] != 0;
   Serial.println("[OTA] Network config saved, rebooting...");
   server.send(200, "text/html; charset=utf-8",
               htmlHead + "<h1>配置已保存</h1><p>机器人即将重启并连接路由器。</p>"
@@ -240,7 +259,7 @@ static void handleUpload(HTTPUpload &upload) {
 
 static void handleUpdatePost() {
   if (!otaCheckAuth(server, netCfg)) return;
-  if (!updateDone) {
+  if (!server.header("Content-Type").startsWith("multipart/") || !updateDone) {
     if (updateResult.length() == 0) updateResult = "<span class='bad'>未收到有效固件</span>";
     server.send(400, "text/html; charset=utf-8",
                 htmlHead + "<h1>升级失败</h1><p>" + updateResult +
@@ -294,7 +313,10 @@ static void handleReboot() {
 static void handleStatus() {
   if (!otaCheckAuth(server, netCfg)) return;
   String json = "{";
-  json += "\"role\":\"boot\",";
+  json += "\"role\":\"boot\",\"lan_ota\":1,";
+  json += "\"boot_id\":\"" + String(bootId) + "\",";
+  const auto *target = bootUpdateTarget();
+  json += "\"target\":\"" + String(target ? target->label : "") + "\",";
   json += "\"build\":\"" + String(__DATE__) + " " + __TIME__ + "\",";
   json += "\"wifi\":\"" + String(wifiConnected ? "sta" : "ap") + "\",";
   json += "\"ip\":\"" + (wifiConnected ? WiFi.localIP().toString() : WiFi.softAPIP().toString()) + "\",";
@@ -309,62 +331,56 @@ static void handleStatus() {
 /* ---------------- 机器可读 JSON API（供脚本 / AI 自动闭环） ---------------- */
 
 static void handleApiHealth() {
-  server.send(200, "application/json", "{\"ok\":true,\"role\":\"boot\"}");
+  server.send(200, "application/json", String("{\"ok\":true,\"role\":\"boot\",\"boot_id\":\"") + bootId + "\"}");
 }
 
-/* 裸二进制上传：curl -u admin:pass --data-binary @app.bin -H "Content-Type: application/octet-stream" http://IP/api/flash */
-static void handleApiFlash() {
-  if (!server.authenticate(netCfg.otaUser, netCfg.otaPassword)) {
-    server.requestAuthentication();
-    return;
-  }
-  int contentLength = server.header("Content-Length").toInt();
-  if (contentLength <= 0) {
-    server.send(400, "application/json", "{\"ok\":false,\"error\":\"missing Content-Length\"}");
-    return;
-  }
-  char err[128] = {0};
-  if (!bootFlashBegin((uint32_t)contentLength, err, sizeof(err))) {
-    server.send(400, "application/json",
-                String("{\"ok\":false,\"error\":\"") + err + "\"}");
-    return;
-  }
+// WebServer 先处理请求体再调用 POST handler。用 raw 回调按块写入，避免缓冲整个镜像。
+static bool rawActive = false;
+static char rawError[128];
 
-  WiFiClient &client = server.client();
-  uint8_t buf[1024];
-  uint32_t total = 0;
-  uint32_t start = millis();
-  bool ok = true;
-  while (total < (uint32_t)contentLength) {
-    if (millis() - start > 60000) { ok = false; break; }
-    int want = (int)sizeof(buf);
-    if ((uint32_t)want > (uint32_t)contentLength - total) want = (int)((uint32_t)contentLength - total);
-    int got = client.read(buf, want);
-    if (got <= 0) {
-      if (!client.connected()) { ok = false; break; }
-      delay(1);
-      continue;
+static void handleRawFlash() {
+  if (server.header("Content-Type") != "application/octet-stream") return;
+  HTTPRaw &raw = server.raw();
+  if (raw.status == RAW_START) {
+    rawError[0] = 0;
+    rawActive = false;
+    if (!server.authenticate(netCfg.otaUser, netCfg.otaPassword)) return;
+    if (server.hasHeader("X-Robot-Boot") && server.header("X-Robot-Boot") != bootId) {
+      strlcpy(rawError, "wrong boot session", sizeof(rawError));
+      return;
     }
-    if (!bootFlashWrite(buf, got, err, sizeof(err))) { ok = false; break; }
-    total += got;
-  }
-
-  if (!ok) {
+    const int size = server.clientContentLength();
+    if (size <= 0 || tryingWifi || rebootPending || uploadStarted) {
+      strlcpy(rawError, "invalid length or busy", sizeof(rawError));
+      return;
+    }
+    rawActive = bootFlashBegin(size, rawError, sizeof(rawError));
+  } else if (rawActive && (raw.status == RAW_ABORTED ||
+             (raw.status == RAW_WRITE && !bootFlashWrite(raw.buf, raw.currentSize, rawError, sizeof(rawError))))) {
     bootFlashAbort();
-    Serial.printf("[OTA] /api/flash aborted after %u bytes\n", (unsigned)total);
-    server.send(500, "application/json",
-                String("{\"ok\":false,\"error\":\"") + (err[0] ? err : "stream interrupted") + "\"}");
+    rawActive = false;
+  }
+}
+
+static void handleApiFlash() {
+  if (!otaCheckAuth(server, netCfg)) return;
+  if (server.header("Content-Type") != "application/octet-stream") {
+    server.send(415, "application/json", "{\"ok\":false,\"error\":\"need application/octet-stream\"}");
     return;
   }
-  if (!bootFlashEnd(err, sizeof(err))) {
-    server.send(500, "application/json",
-                String("{\"ok\":false,\"error\":\"") + err + "\"}");
+  if (!rawActive) {
+    server.send(400, "application/json", String("{\"ok\":false,\"error\":\"") + rawError + "\"}");
+    return;
+  }
+  rawActive = false;
+  if (!bootFlashEnd(rawError, sizeof(rawError))) {
+    server.send(400, "application/json", String("{\"ok\":false,\"error\":\"") + rawError + "\"}");
     return;
   }
   server.send(200, "application/json",
               String("{\"ok\":true,\"target\":\"") + otaBootPartition() +
-              "\",\"bytes\":" + String(total) + ",\"reboot\":true}");
-  scheduleReboot(1200);
+              "\",\"bytes\":" + String(server.clientContentLength()) + ",\"reboot\":true}");
+  scheduleReboot(1500);
 }
 
 static void handleApiBootApp() {
@@ -389,11 +405,95 @@ static void handleApiRollback() {
 
 /* ---------------- BLE 升级闭环（BOOT 侧） ---------------- */
 
+// 配网由 BOOT 处理。BLE 保持在线，连接成功后才持久化，失败时恢复旧网络。
+static void beginStation(const RobotNetConfig &cfg) {
+  WiFi.persistent(false);
+  WiFi.setAutoReconnect(false);
+  if (WiFi.getMode() & WIFI_STA) WiFi.STA.disconnect(false, 500);
+  WiFi.mode(apStarted ? WIFI_AP_STA : WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  if (cfg.useStaticIP) WiFi.config(cfg.localIP, cfg.gateway, cfg.subnet, cfg.dns);
+  else {
+    IPAddress zero(0,0,0,0);
+    WiFi.config(zero, zero, zero);
+  }
+  wifiConnected = false;
+  wifiSince = millis();
+  WiFi.begin(cfg.ssid, cfg.password);
+}
+
+static void pollStation() {
+  if (!tryingWifi && !hasNetCfg) return;
+  const RobotNetConfig &want = tryingWifi ? candidate : netCfg;
+  const bool online = WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0,0,0,0)
+                      && WiFi.SSID() == want.ssid;
+  if (tryingWifi && (online || millis() - wifiSince > 20000)) {
+    tryingWifi = false;
+    if (online && otaNetSave(candidate)) {
+      netCfg = candidate;
+      hasNetCfg = true;
+      wifiResult = "saved";
+    } else {
+      wifiResult = online ? "save_failed" : "connect_failed";
+      if (online) otaNetSave(netCfg);
+      if (hasNetCfg) beginStation(netCfg);
+      else WiFi.mode(apStarted ? WIFI_AP : WIFI_OFF);
+      return;
+    }
+  }
+  if (online && !wifiConnected) {
+    if (!webStarted) startWeb();
+    if (MDNS.begin(netCfg.mdnsName)) MDNS.addService("http", "tcp", 80);
+  }
+  if (!online && wifiConnected) MDNS.end();
+  wifiConnected = online;
+  if (!online && !tryingWifi && millis() - wifiSince > 30000) {
+    wifiSince = millis();
+    WiFi.reconnect();
+  }
+}
+
+static void wifiCommand(const char *json, char *reply, size_t cap) {
+  cJSON *root = cJSON_Parse(json);
+  const char *ssid = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "ssid"));
+  const char *pass = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "pass"));
+  if (tryingWifi || rebootPending || uploadStarted || bootFlashReady()) {
+    snprintf(reply, cap, "{\"ok\":false,\"error\":\"busy\"}");
+  } else if (!ssid || !ssid[0] || strlen(ssid) > 32 || !pass || strlen(pass) > 64 ||
+             (pass[0] && strlen(pass) < 8)) {
+    snprintf(reply, cap, "{\"ok\":false,\"error\":\"invalid wifi fields\"}");
+  } else {
+    candidate = netCfg;
+    strlcpy(candidate.ssid, ssid, sizeof(candidate.ssid));
+    strlcpy(candidate.password, pass, sizeof(candidate.password));
+    candidate.useStaticIP = false;
+    tryingWifi = true;
+    wifiResult = "connecting";
+    if (wifiConnected) MDNS.end();
+    beginStation(candidate);
+    snprintf(reply, cap, "{\"ok\":true,\"action\":\"wifi_set\"}");
+  }
+  cJSON_Delete(root);
+}
+
 static bool bleBootCommand(const char *json, char *reply, size_t cap) {
-  if (strstr(json, "\"status\"") != nullptr) {
+  char cmd[32];
+  if (!bleJsonString(json, "cmd", cmd, sizeof(cmd))) return false;
+  if (!strcmp(cmd, "wifi_set")) {
+    wifiCommand(json, reply, cap);
+    return true;
+  }
+  if (!strcmp(cmd, "wifi_status")) {
+    snprintf(reply, cap,
+             "{\"ok\":true,\"saved\":%s,\"connected\":%s,\"result\":\"%s\",\"ip\":\"%s\",\"boot_id\":\"%s\"}",
+             hasNetCfg ? "true" : "false", wifiConnected ? "true" : "false", wifiResult,
+             wifiConnected ? WiFi.localIP().toString().c_str() : "0.0.0.0", bootId);
+    return true;
+  }
+  if (!strcmp(cmd, "status")) {
     const auto *target = bootUpdateTarget();
     snprintf(reply, cap,
-             "{\"role\":\"boot\",\"proto\":2,\"target\":\"%s\",\"last_app\":\"%s\",\"offset\":%u,\"ip\":\"%s\",\"rssi\":%d,\"running\":\"%s\","
+             "{\"role\":\"boot\",\"proto\":2,\"lan_ota\":1,\"target\":\"%s\",\"last_app\":\"%s\",\"offset\":%u,\"ip\":\"%s\",\"rssi\":%d,\"running\":\"%s\","
              "\"next_boot\":\"%s\",\"prev_slot\":\"%s\",\"build\":\"%s %s\","
              "\"uptime_ms\":%u,\"ble_mtu\":%u,\"mdns\":\"%s.local\"}",
              target ? target->label : "", bootLastApp().c_str(), target ? (unsigned)target->address : 0,
@@ -404,7 +504,11 @@ static bool bleBootCommand(const char *json, char *reply, size_t cap) {
              (unsigned)bleOtaMtu(), netCfg.mdnsName);
     return true;
   }
-  if (strstr(json, "\"net_set\"") != nullptr) {
+  if (tryingWifi) {
+    snprintf(reply, cap, "{\"ok\":false,\"error\":\"wifi busy\"}");
+    return true;
+  }
+  if (!strcmp(cmd, "net_set")) {
     RobotNetConfig cfg;
     otaNetLoad(cfg);
     bleJsonString(json, "ssid", cfg.ssid, sizeof(cfg.ssid));
@@ -424,10 +528,11 @@ static bool bleBootCommand(const char *json, char *reply, size_t cap) {
       cfg.subnet = IPAddress((sn >> 24) & 0xFF, (sn >> 16) & 0xFF, (sn >> 8) & 0xFF, sn & 0xFF);
     if (bleJsonUInt(json, "dns", dns))
       cfg.dns = IPAddress((dns >> 24) & 0xFF, (dns >> 16) & 0xFF, (dns >> 8) & 0xFF, dns & 0xFF);
-    otaNetSave(cfg);
-    snprintf(reply, cap,
-             "{\"ok\":true,\"action\":\"net_set\",\"ssid\":\"%s\",\"reboot\":true}",
-             cfg.ssid);
+    if (!otaNetSave(cfg)) {
+      snprintf(reply, cap, "{\"ok\":false,\"error\":\"NVS save failed\"}");
+      return true;
+    }
+    snprintf(reply, cap, "{\"ok\":true,\"action\":\"net_set\",\"reboot\":true}");
     scheduleReboot(1500);
     return true;
   }
@@ -459,7 +564,7 @@ static bool bleBootCommand(const char *json, char *reply, size_t cap) {
 
 static int bleBootFwBegin(uint32_t size, uint32_t crc, char *err, size_t cap) {
   (void)crc;   /* CRC 由 ble_proto 层累计并在 fw_end 校验 */
-  if (rebootPending || uploadStarted) { snprintf(err, cap, "busy"); return -1; }
+  if (tryingWifi || rebootPending || uploadStarted) { snprintf(err, cap, "busy"); return -1; }
   return bootFlashBegin(size, err, cap) ? 0 : -1;
 }
 static int bleBootFwWrite(const uint8_t *data, size_t len, char *err, size_t cap) {
@@ -484,36 +589,23 @@ static const BleOtaHandlers bleBootHandlers = {
 
 static void startWeb() {
   webStarted = true;
-  if (hasNetCfg) {
-    wifiConnected = otaNetConnect(netCfg, OTA_CONNECT_TIMEOUT_MS, BOOT_AP_SSID, BOOT_AP_PASS);
-  } else {
-    Serial.println("[OTA] No saved WiFi config, entering AP setup mode.");
-    WiFi.mode(WIFI_AP);
-    WiFi.softAP(BOOT_AP_SSID, BOOT_AP_PASS);
-    Serial.printf("[OTA] Setup AP: %s / %s  IP: %s\n",
-                  BOOT_AP_SSID, BOOT_AP_PASS, WiFi.softAPIP().toString().c_str());
-  }
-
+  const char *headers[] = {"Content-Type", "X-Robot-Boot"};
+  server.collectHeaders(headers, 2);
   server.on("/", HTTP_GET, handleRoot);
   server.on("/wifi", HTTP_POST, handleWifiSave);
-  server.on("/update", HTTP_POST, handleUpdatePost, []() { handleUpload(server.upload()); });
+  server.on("/update", HTTP_POST, handleUpdatePost, []() {
+    if (server.header("Content-Type").startsWith("multipart/")) handleUpload(server.upload());
+  });
   server.on("/bootapp", HTTP_POST, handleBootApp);
   server.on("/rollback", HTTP_POST, handleRollback);
   server.on("/reboot", HTTP_POST, handleReboot);
   server.on("/status", HTTP_GET, handleStatus);
   server.on("/api/health", HTTP_GET, handleApiHealth);
   server.on("/api/status", HTTP_GET, handleStatus);
-  server.on("/api/flash", HTTP_POST, handleApiFlash);
+  server.on("/api/flash", HTTP_POST, handleApiFlash, handleRawFlash);
   server.on("/api/bootapp", HTTP_POST, handleApiBootApp);
   server.on("/api/rollback", HTTP_POST, handleApiRollback);
   server.begin();
-
-  otaPrintStatus("BOOT");
-  Serial.printf("[OTA] Open http://%s/ to upload APP firmware\n",
-                (wifiConnected ? WiFi.localIP().toString() : WiFi.softAPIP().toString()).c_str());
-  Serial.printf("[OTA] Auth user: %s | pass: %s (change on /wifi page)\n",
-                netCfg.otaUser, netCfg.otaPassword);
-
 }
 
 void setup() {
@@ -522,16 +614,23 @@ void setup() {
   pinMode(BOOT_LED_PIN, OUTPUT);
   pinMode(0, INPUT_PULLUP);
   hasNetCfg = otaNetLoad(netCfg);
-  // 仅 USB 供电时双射频启动会引起欠压复位。未配网时优先 BLE，短按 BOOT 开热点。
-  if (hasNetCfg) startWeb();
+  // 未配网时优先 BLE，短按 BOOT 开热点，减少 USB 供电时的负载。
+  snprintf(bootId, sizeof(bootId), "%08x%08x", (unsigned)esp_random(), (unsigned)esp_random());
   bleOtaStart(&bleBootHandlers, "ZHX_TEC");
+  if (hasNetCfg) beginStation(netCfg);
 }
 
 void loop() {
   // 固件会话独占 Flash。BLE 回调只入队，避免与 HTTP 上传并发操作分区。
   if (!bootFlashReady() && !rebootPending) {
-    if (!webStarted && digitalRead(0) == LOW) startWeb();
-    if (webStarted) server.handleClient();
+    pollStation();
+    if (!apStarted && !tryingWifi && !wifiConnected && digitalRead(0) == LOW) {
+      WiFi.persistent(false);
+      WiFi.mode(hasNetCfg ? WIFI_AP_STA : WIFI_AP);
+      apStarted = WiFi.softAP(BOOT_AP_SSID, BOOT_AP_PASS);
+      if (apStarted && !webStarted) startWeb();
+    }
+    if (webStarted && !tryingWifi) server.handleClient();
   }
   bleOtaPoll();
   if (!bleOtaConnected()) delay(2);

@@ -16,6 +16,9 @@ def build(target, toolchain):
     for filename in ("ble_ota.cpp", "ble_ota.h", "ble_proto.c", "ble_proto.h"):
         if (ROOT / "ble" / filename).read_bytes() != (ROOT / sketch / filename).read_bytes():
             raise ValueError(f"{sketch}/{filename} differs from ble/{filename}")
+    for filename in ("ota_common.cpp", "ota_common.h"):
+        if (ROOT / "boot" / filename).read_bytes() != (ROOT / "app" / filename).read_bytes():
+            raise ValueError(f"boot/{filename} differs from app/{filename}")
     if (ROOT / "partitions.csv").read_bytes() != (ROOT / sketch / "partitions.csv").read_bytes():
         raise ValueError(f"{sketch}/partitions.csv differs from the shared layout")
     cmd = [toolchain / "arduino-cli/arduino-cli.exe", "--config-file",

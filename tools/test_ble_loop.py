@@ -110,8 +110,15 @@ class TestOta(unittest.IsolatedAsyncioTestCase):
         bot.flash.assert_not_awaited()
 
     async def test_two_rounds_reconnect_and_alternate(self):
+        await self.check_two_rounds("ble")
+
+    async def test_two_rounds_wifi(self):
+        await self.check_two_rounds("wifi")
+
+    async def check_two_rounds(self, transport):
         image = bytes(range(256)) * 14
-        args = Namespace(name="ZHX_TEC", address=None, repeat=2, password="pw", firmware="test.bin")
+        args = Namespace(name="ZHX_TEC", address=None, repeat=2, password="pw",
+                         firmware="test.bin", transport=transport)
         roles = ["app", "boot", "app", "app", "boot", "app"]
         slots = ["ota_0", "ota_1", "ota_1", "ota_1", "ota_0", "ota_0"]
         sessions = []
@@ -147,11 +154,13 @@ class TestOta(unittest.IsolatedAsyncioTestCase):
                             msg.update(ota_proto=2, running=self.slot, next_boot=self.slot,
                                        sha256=image[-32:].hex())
                         else:
-                            msg.update(proto=2, running="factory", target=self.slot,
+                            msg.update(proto=2, running="factory", target=self.slot, lan_ota=1,
                                        offset=0x210000 if self.slot == "ota_0" else 0x430000)
+                    if cmd == "wifi_status":
+                        msg.update(connected=True, saved=True, ip="192.168.1.5", boot_id=self.slot)
                     if cmd == "ota_enter":
                         msg.update(reboot=True)
-                    if cmd in ("ping", "status", "ota_enter", "auth"):
+                    if cmd in ("ping", "status", "ota_enter", "auth", "wifi_status"):
                         self.commands.append(cmd)
                         self.bot._on_notify(None, (json.dumps(msg) + "\n").encode())
                         return
@@ -161,15 +170,27 @@ class TestOta(unittest.IsolatedAsyncioTestCase):
         with (patch.object(ble_loop, "BleakClient", Device),
               patch.object(ble_loop, "find_device", AsyncMock(return_value=found)) as find,
               patch.object(ble_loop, "read_image", return_value=image),
+              patch.object(ble_loop, "lan_upload") as upload,
               patch.object(ble_loop.asyncio, "sleep", AsyncMock()),
               patch("builtins.print")):
             self.assertEqual(await ble_loop.cmd_flash(args), 0)
         self.assertEqual(len(sessions), 6)
+        if transport == "wifi":
+            self.assertEqual([c.args[3] for c in upload.call_args_list], ["ota_1", "ota_0"])
+            for call in upload.call_args_list:
+                net, _, raw, slot = call.args
+                self.assertEqual(net["boot_id"], slot)
+                self.assertEqual(raw, image)
+        else:
+            upload.assert_not_called()
         for call in find.await_args_list[1:]:
             self.assertEqual(call.args[2], found.address)
         for dev in sessions:
             self.assertFalse(dev.is_connected)
-            if dev.role == "boot":
+            if dev.role == "boot" and transport == "wifi":
+                self.assertIn("wifi_status", dev.commands)
+                self.assertFalse(dev.written)
+            elif dev.role == "boot":
                 self.assertEqual(dev.written, image)
                 self.assertTrue(dev.ended)
         for index in (0, 3):

@@ -41,7 +41,7 @@ struct RobotNetConfig {
 bool otaNetLoad(RobotNetConfig &cfg);
 
 /* 保存共享网络配置到 NVS（boot 配网页调用） */
-void otaNetSave(const RobotNetConfig &cfg);
+bool otaNetSave(const RobotNetConfig &cfg);
 
 /* 连接共同局域网；失败时如提供 fallbackApSsid 则启动 AP 配网兜底 */
 bool otaNetConnect(const RobotNetConfig &cfg, uint32_t timeoutMs = OTA_CONNECT_TIMEOUT_MS,

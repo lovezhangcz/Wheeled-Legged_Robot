@@ -7,7 +7,7 @@
     编译 -> 推送固件 -> 重启校验 -> 采集遥测 -> 试调参数 -> 评估 -> 固化
 的连续闭环。
 
-默认连接 192.168.1.200（BOOT 配网页设定的静态 IP），用户 admin / 12345678。
+旧静态地址默认 192.168.1.200。BLE 配网后请用 --host 指定 DHCP 分配的 IP。
 可用 --host 或环境变量 ROBOT_HOST / ROBOT_USER / ROBOT_PASS 覆盖。
 
 安全提示：
@@ -33,6 +33,11 @@ import time
 import urllib.error
 import urllib.request
 
+if __package__:
+    from .ota_image import read_image, verify_app
+else:
+    from ota_image import read_image, verify_app
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOG_DIR = os.path.join(ROOT, "tools", "loop_logs")
 
@@ -43,19 +48,25 @@ DEFAULT_PASS = os.environ.get("ROBOT_PASS", "12345678")
 # 低腿/高腿 PID 数组顺序：[angle, gyro, distance, speed, yaw_angle, yaw_gyro, lqr_u]
 DEFAULT_TUNE_KEYS = ["low_p[0]", "low_i[0]", "low_d[0]", "low_p[6]", "low_i[6]", "low_d[6]"]
 
-# 局域网直连必须绕过系统 HTTP_PROXY，否则本机代理会拦截 192.168.x.x
-OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+# 直连机器人，不把登录信息或固件送到代理或重定向地址。
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
 
 class RobotError(Exception):
     pass
 
 
-def api(host, user, password, path, method="GET", payload=None, raw=None, timeout=6):
+def api(host, user, password, path, method="GET", payload=None, raw=None, timeout=6, extra_headers=None):
     """调用机器人 HTTP API；返回解析后的 JSON dict。"""
     url = "http://%s%s" % (host, path)
     data = None
-    headers = {}
+    headers = dict(extra_headers or {})
     if raw is not None:
         data = raw
         headers["Content-Type"] = "application/octet-stream"
@@ -72,22 +83,44 @@ def api(host, user, password, path, method="GET", payload=None, raw=None, timeou
             body = resp.read().decode("utf-8", "replace").strip()
             return json.loads(body) if body else {}
     except urllib.error.HTTPError as e:
-        detail = e.read().decode("utf-8", "replace").strip()
+        with e:
+            detail = e.read().decode("utf-8", "replace").strip()
         raise RobotError("HTTP %d %s -> %s: %s" % (e.code, method, path, detail))
     except Exception as e:
         raise RobotError("连接失败 %s: %s" % (url, e))
 
 
+def upload_boot(host, user, password, image, target, boot_id):
+    """先比对本次 BOOT 启动标识，再发送认证信息与固件。"""
+    health = api(host, None, None, "/api/health")
+    if (not boot_id or not health.get("ok") or health.get("role") != "boot"
+            or health.get("boot_id") != boot_id):
+        raise RobotError("局域网地址与本次 BOOT 不符，请重新查询 IP")
+    status = api(host, user, password, "/api/status")
+    if target is None:
+        target = status.get("target")
+    if (status.get("role") != "boot" or status.get("running") != "factory"
+            or status.get("lan_ota") != 1 or status.get("boot_id") != boot_id
+            or target not in ("ota_0", "ota_1") or status.get("target") != target):
+        raise RobotError("BOOT 版本、启动标识或目标分区不符")
+    result = api(host, user, password, "/api/flash", method="POST", raw=image,
+                 extra_headers={"X-Robot-Boot": boot_id}, timeout=120)
+    if (not result.get("ok") or not result.get("reboot")
+            or result.get("target") != target or result.get("bytes") != len(image)):
+        raise RobotError(f"固件写入结果不符，请检查设备状态 {result}")
+    return result
+
+
 def probe(host, user, password):
     """探测当前运行的是 APP 还是 BOOT。"""
     try:
-        st = api(host, user, password, "/api/status", timeout=3)
+        st = api(host, None, None, "/api/status", timeout=3)
         if st.get("role") == "app":
             return "app", st
     except RobotError:
         pass
     try:
-        st = api(host, user, password, "/api/health", timeout=2)
+        st = api(host, None, None, "/api/health", timeout=2)
         if st.get("role") == "boot":
             return "boot", st
     except RobotError:
@@ -125,26 +158,37 @@ def flash(host, user, password, firmware_path):
     """全自动固件升级：进 BOOT -> 裸二进制上传 -> 等待 APP 上线 -> 校验分区。"""
     if not os.path.isfile(firmware_path):
         raise RobotError("固件不存在: " + firmware_path)
-    size = os.path.getsize(firmware_path)
+    try:
+        raw = read_image(firmware_path)
+    except ValueError as exc:
+        raise RobotError(str(exc)) from exc
+    if b'"maintenance":true' in raw:
+        raise RobotError("维护版关闭 Wi-Fi，请用 ble_loop.py flash --transport wifi 通过蓝牙做重启校验")
+    size = len(raw)
     cur, st = probe(host, user, password)
     print("[flash] 当前角色=%s, 固件=%s (%d bytes)" % (cur, os.path.basename(firmware_path), size), flush=True)
 
     if cur == "app":
         before_slot = st.get("running")
-        api(host, user, password, "/api/ota/enter", method="POST")
+        if before_slot not in ("ota_0", "ota_1"):
+            raise RobotError("APP 运行分区未知，停止升级")
+        response = api(host, user, password, "/api/ota/enter", method="POST")
+        if not response.get("ok") or not response.get("reboot"):
+            raise RobotError("APP 未确认重启进入 BOOT")
         st = wait_for(host, user, password, "boot", timeout=25)
         print("[flash] BOOT 已上线: %s" % st, flush=True)
     else:
-        before_slot = api(host, user, password, "/api/status").get("next_boot")
+        before_slot = None
 
-    with open(firmware_path, "rb") as f:
-        raw = f.read()
-    res = api(host, user, password, "/api/flash", method="POST", raw=raw, timeout=90)
+    target = {"ota_0": "ota_1", "ota_1": "ota_0"}.get(before_slot)
+    res = upload_boot(host, user, password, raw, target, st.get("boot_id"))
     print("[flash] 写入结果: %s" % res, flush=True)
-    if not res.get("ok"):
-        raise RobotError("固件写入失败: " + str(res))
 
     app_st = wait_for(host, user, password, "app", timeout=40)
+    try:
+        verify_app(app_st, res["target"], raw)
+    except RuntimeError as exc:
+        raise RobotError(str(exc)) from exc
     print("[flash] APP 已上线: running=%s build=%s" % (app_st.get("running"), app_st.get("build")), flush=True)
     return {
         "ok": True,

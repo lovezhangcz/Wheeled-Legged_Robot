@@ -17,7 +17,7 @@ RobotNetConfig::RobotNetConfig() {
   strlcpy(otaUser, OTA_DEFAULT_OTA_USER, sizeof(otaUser));
   strlcpy(otaPassword, OTA_DEFAULT_OTA_PASS, sizeof(otaPassword));
   strlcpy(mdnsName, OTA_DEFAULT_MDNS, sizeof(mdnsName));
-  useStaticIP = true;
+  useStaticIP = false;
   localIP = IPAddress(192, 168, 1, 200);
   gateway = IPAddress(192, 168, 1, 1);
   subnet  = IPAddress(255, 255, 255, 0);
@@ -48,9 +48,9 @@ bool otaNetLoad(RobotNetConfig &cfg) {
   return found && cfg.ssid[0] != '\0';
 }
 
-void otaNetSave(const RobotNetConfig &cfg) {
+bool otaNetSave(const RobotNetConfig &cfg) {
   Preferences prefs;
-  if (!prefs.begin(OTA_NVS_NAMESPACE, false)) return;
+  if (!prefs.begin(OTA_NVS_NAMESPACE, false)) return false;
   prefs.putString("ssid", cfg.ssid);
   prefs.putString("pass", cfg.password);
   prefs.putString("ota_user", cfg.otaUser);
@@ -62,10 +62,18 @@ void otaNetSave(const RobotNetConfig &cfg) {
   prefs.putUInt("subnet",   ipToU32(cfg.subnet));
   prefs.putUInt("dns",      ipToU32(cfg.dns));
   prefs.end();
+  RobotNetConfig saved;
+  otaNetLoad(saved);
+  return !strcmp(saved.ssid, cfg.ssid) && !strcmp(saved.password, cfg.password) &&
+         !strcmp(saved.otaUser, cfg.otaUser) && !strcmp(saved.otaPassword, cfg.otaPassword) &&
+         !strcmp(saved.mdnsName, cfg.mdnsName) && saved.useStaticIP == cfg.useStaticIP &&
+         (!cfg.useStaticIP || (saved.localIP == cfg.localIP && saved.gateway == cfg.gateway &&
+                               saved.subnet == cfg.subnet && saved.dns == cfg.dns));
 }
 
 bool otaNetConnect(const RobotNetConfig &cfg, uint32_t timeoutMs,
                    const char *fallbackApSsid, const char *fallbackApPass) {
+  WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   if (cfg.useStaticIP) {

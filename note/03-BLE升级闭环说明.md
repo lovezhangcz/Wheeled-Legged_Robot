@@ -1,9 +1,11 @@
-# BLE 升级闭环说明（无需路由器）
+# BLE 配网与升级闭环说明
 
 > 建立日期：2026-12-26
-> 目标：不依赖WiFi路由器，用电脑通过 BLE 完成「触发进升级模式 → 推送固件 → 重启验证 → 读遥测/调参」全闭环，并可与我方 AI 自动调试流程衔接。
+> 可通过 BLE 直传，也可用 BLE 进入 BOOT、查询地址和校验重启结果，用 Wi-Fi 传输固件。
 
-**实测结果**　2026-12-26 维护版连续两轮升级成功，第三轮更换镜像并模拟丢包后补发成功。运行槽依次为 `ota_1 → ota_0 → ota_1`。详见 [实测记录](04-固件编译与烧录记录.md#73-反复升级验证)。
+**Wi-Fi 实测**　连续两轮写入分别耗时 35.9 秒、36.1 秒，中断后从头重传也已通过。操作见第 4.3 节，实测见 [烧录笔记](04-固件编译与烧录记录.md) 第 8 节。
+
+**BLE 实测**　2026-12-26 维护版连续两轮升级成功，第三轮更换镜像并模拟丢包后补发成功。运行槽依次为 `ota_1 → ota_0 → ota_1`。详见 [实测记录](04-固件编译与烧录记录.md#73-反复升级验证)。
 
 ## 1. 服务与通道设计
 
@@ -37,6 +39,7 @@
 | `ping` / `auth` / `status` | 两者 | 状态与鉴权 |
 | `telemetry` / `config` / `config_set` | APP | 与 `/api/*` 共用同一套业务处理 |
 | `ota_enter` | APP | 安全停车并重启进 BOOT |
+| `wifi_set` / `wifi_status` | BOOT | 先试连再保存 DHCP 网络，查询连接结果和 IP |
 | `net_set` | 两者 | 写共享 NVS 配网（SSID/密码/静态 IP/OTA 密码） |
 | `fw_begin` / `fw_sync` / `fw_end` / `fw_abort` | BOOT | 固件会话 |
 | `bootapp` / `rollback` / `reboot` | BOOT | 分区切换 |
@@ -94,7 +97,30 @@ py tools/ble_loop.py --address 10:BD:A3:5E:29:CD flash --firmware firmware/app.b
 
 `py tools/build_ota.py boot` 只生成 BOOT 镜像。旧版 BOOT 需要先通过 UART 更新到 v2，本板若曾用 QIO 构建，必须同步更新 `0x0 firmware/bootloader.bin` 和 `0x10000 firmware/boot.bin`，详见 04 第 7 节。切勿在 APP 运行时直接把 BOOT 镜像发到 FW 特征。
 
-### 4.3 救急与回退
+### 4.3 通过 BLE 配网，用局域网反复升级
+
+先平放或固定机器人，接稳定电源。下列操作在 `codework` 运行。旧 BOOT 需通过 UART 更新到带 `lan_ota=1` 的版本。**配网及查询 IP 都会让 APP 进入 BOOT，停止运动控制，完成后留在 BOOT**。
+
+```powershell
+# 首次配网或更换路由器。输入 2.4 GHz 名称和密码后点击“连接并保存”
+py tools/wifi_setup.py --address 10:BD:A3:5E:29:CD
+
+# 可选，查询 BOOT 已连接的 IP
+py tools/ble_loop.py --address 10:BD:A3:5E:29:CD wifi
+
+# 日常升级，只需编译并运行这两条。省略 --repeat 2 时执行一轮
+py tools/build_ota.py app_maintenance
+py tools/ble_loop.py --address 10:BD:A3:5E:29:CD flash --transport wifi --firmware firmware/app_maintenance.bin --repeat 2
+```
+
+- 无图形界面时，可用 `py tools/ble_loop.py --address 10:BD:A3:5E:29:CD wifi --ssid "网络名"`，按提示输入密码。开放网络加 `--open-network`。网络名按 UTF-8 计算，最长 32 字节。电脑可用 5 GHz 或有线网，须能直连机器人的 TCP 80 端口。
+- 指令 `wifi_set` 携带 `ssid`、`pass`，BOOT 先通过 DHCP 试连，约 20 秒内取得 IP 才写入 NVS `ota_net` 并读回核对。仅记住最近一次成功配置的网络。试连失败时保留并恢复原网络。网页和旧 `net_set` 仍直接保存配置。BOOT 重启后自动回连，离线时定期重试，仍可通过 BLE 配网或直接升级。
+- `wifi_status` 返回 `saved`、`connected`、`ip`、`boot_id` 和 `result`。配网成功需看到 `result=saved`。正常重启后 `result=idle`。若 `result=connect_failed` 或 `save_failed`，即使原网络已恢复也会报告本次配网失败。
+- 每轮都通过 BLE 获取当前 IP 和启动标识，核对 HTTP 的 BOOT 身份和目标槽，再上传 APP。上传结束后通过 BLE 校验分区和摘要。维护版启动后 Wi-Fi 关闭，显示 `0.0.0.0` 正常。正式版沿用同一网络配置，刷写前请遵守 4.2 的运动安全要求。
+- 默认 `--transport ble` 可脱离路由器工作。Wi-Fi 中断后请先 `probe`，确定当前分区再从头重传。未实现跨连接断点续传。
+- 使用可信的近场环境和局域网。BLE 配网没有强制配对加密，HTTP Basic 不加密，启动标识只用于核对本次启动。电脑工具不保存 Wi-Fi 密码。可用环境变量 `ROBOT_PASS` 设置 OTA 密码，HTTP 用户名可用 `ROBOT_USER` 设置。
+
+### 4.4 救急与回退
 
 - APP 主循环仍在运行时可长按板载 BOOT 键（GPIO0）3 秒进 BOOT。若启动阶段卡死、主循环没有运行，按键逻辑也不会执行，需用 UART 恢复。
 - 刷入的 APP 起不来：BLE 连 BOOT 后发 `{"cmd":"rollback"}` 或 `{"cmd":"bootapp"}`；
