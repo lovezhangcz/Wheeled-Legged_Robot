@@ -1,0 +1,67 @@
+# FootWheelRobot 二次开发仓库 · Git 过滤规则
+# 仓库根：D:/gitwork/FootWheelRobot/codework
+# 原则：只纳入源码、开发笔记与轻量文本；大体积硬件资料与编译产物不进仓库
+
+# 1. 编译 / 构建 / 编辑器产物
+.pio/
+.pioenvs/
+.vscode/
+build/
+dist/
+*.bin
+*.elf
+*.hex
+*.map
+*.o
+*.a
+*.obj
+*.pyc
+__pycache__/
+*.swp
+*~
+
+# 2. 大体积二进制硬件资料（保留在 hardware/ 磁盘上，不纳入 Git）
+*.pdf
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.bmp
+*.mp4
+*.zip
+*.rar
+*.7z
+*.tar.gz
+*.docx
+*.xlsx
+*.pptx
+*.xmind
+*.stl
+*.step
+*.stp
+*.exe
+*.dll
+*.so
+
+# 3. 密钥与本地私有配置（OTA 密码、设备密钥等禁止提交）
+.env
+*.key
+*.pem
+secrets.*
+*.local
+
+# 4. 系统与临时文件
+.DS_Store
+Thumbs.db
+desktop.ini
+*.tmp
+
+# 5. WorkBuddy 工作区数据
+.workbuddy/
+
+# 纳入版本控制的主要内容：
+#   Wheeled-Legged_Robot/*.ino *.cpp *.h   —— 开发代码
+#   note/*.md                              —— 开发笔记
+#   .gitignore                             —— 本过滤规则
+# 如需把某份硬件资料一并入库，在对应规则后加例外，例如：
+#   !hardware/主板原理图.png
