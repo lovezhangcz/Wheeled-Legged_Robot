@@ -60,7 +60,10 @@ desktop.ini
 .workbuddy/
 
 # 纳入版本控制的主要内容：
-#   Wheeled-Legged_Robot/*.ino *.cpp *.h   —— 开发代码
+#   Wheeled-Legged_Robot/*.ino *.cpp *.h   —— 原厂基线代码
+#   boot/、app/                             —— 局域网 OTA 双工程源码与配置
+#   ble/                                    —— BLE 升级闭环共用协议与 GATT 模块
+#   partitions.csv                          —— 共用 8MB 分区表
 #   note/*.md                              —— 开发笔记
 #   .gitignore                             —— 本过滤规则
 # 如需把某份硬件资料一并入库，在对应规则后加例外，例如：

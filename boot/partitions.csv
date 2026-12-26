@@ -1,0 +1,12 @@
+# ESP32-S3 8MB Flash partition table for Wheeled-Legged Robot LAN OTA
+# factory : permanent BOOT updater (never overwritten by OTA)
+# ota_0/1 : dual APP slots for A/B rollback
+# spiffs  : reserved for user data
+# Name,     Type, SubType,  Offset,   Size,     Flags
+nvs,       data, nvs,      0x9000,   0x5000,
+otadata,   data, ota,      0xE000,   0x2000,
+factory,   app,  factory,  0x10000,  0x200000,
+ota_0,     app,  ota_0,    0x210000, 0x220000,
+ota_1,     app,  ota_1,    0x430000, 0x220000,
+spiffs,    data, spiffs,   0x650000, 0x190000,
+coredump,  data, coredump, 0x7E0000, 0x20000,
