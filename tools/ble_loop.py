@@ -390,8 +390,9 @@ async def cmd_telemetry(args):
                 raise RuntimeError(f"遥测不可用 {r}")
             if r.get("role") == "app" and "angle" in r:
                 samples.append(float(r["angle"]))
-                print("t=%s angle=%.3f gyro=%.3f lqr_u=%.3f" %
-                      (r.get("t_ms"), r["angle"], r.get("gyro", 0), r.get("lqr_u", 0)))
+                print("t=%s balancing=%s battery=%s angle=%.3f gyro=%.3f lqr_u=%.3f" %
+                      (r.get("t_ms"), r.get("balancing", "?"), r.get("battery_flag", "?"),
+                       r["angle"], r.get("gyro", 0), r.get("lqr_u", 0)))
             await asyncio.sleep(args.interval)
         if samples:
             rms = math.sqrt(sum(x * x for x in samples) / len(samples))
@@ -442,6 +443,8 @@ async def cmd_tune(args):
                 r = await asyncio.wait_for(bot.cmd({"cmd": "telemetry"}), 5.0)
                 if "angle" not in r:
                     raise RuntimeError(f"遥测不可用 {r}")
+                if r.get("balancing") is False:
+                    raise RuntimeError("未处于平衡状态，停止试参")
                 vals.append(float(r["angle"]))
             return math.sqrt(sum(v * v for v in vals) / len(vals))
 
@@ -459,7 +462,11 @@ async def cmd_tune(args):
                     if not r.get("ok"):
                         print("  写入失败:", r)
                         continue
-                    s = await score()
+                    try:
+                        s = await score()
+                    except Exception:
+                        await bot.cmd({"cmd": "config_set", target: best, "persist": False})
+                        raise
                     print("  %s=%.4f -> score=%.4f" % (target, cand, s), flush=True)
                     if s < best_s:
                         best_s, best = s, cand

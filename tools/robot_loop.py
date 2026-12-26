@@ -215,6 +215,8 @@ def sample(host, user, password, seconds=3.0, interval=0.15):
 
 def metrics(samples):
     """把遥测样本归纳成可比较的稳定性指标（score 越小越稳）。"""
+    if any(s.get("balancing") is False or "angle" not in s for s in samples):
+        return {"n": len(samples), "score": 1e9, "error": "未持续处于平衡状态"}
     if len(samples) < 5:
         return {"n": len(samples), "score": 1e9, "error": "样本不足"}
     angles = [float(s.get("angle", 0)) for s in samples]
@@ -256,6 +258,8 @@ def tune(host, user, password, seconds=3.0, rounds=3, step=0.1,
     keys = keys or DEFAULT_TUNE_KEYS
     cfg = api(host, user, password, "/api/config")
     base = metrics(sample(host, user, password, seconds))
+    if "error" in base:
+        raise RobotError(base["error"] + "，停止试参")
     best_cfg, best = json.loads(json.dumps(cfg)), base
     print("[tune] 基线: %s | armed=%s" % (base, armed), flush=True)
     history = [{"round": 0, "metrics": base, "config": best_cfg}]
@@ -268,6 +272,9 @@ def tune(host, user, password, seconds=3.0, rounds=3, step=0.1,
         api(host, user, password, "/api/config", method="POST", payload=candidate)
         time.sleep(0.6)
         m = metrics(sample(host, user, password, seconds))
+        if "error" in m:
+            api(host, user, password, "/api/config", method="POST", payload=best_cfg)
+            raise RobotError(m["error"] + "，已恢复试参前的配置")
         print("[tune] %s -> score=%s (best=%s) %s" % (tag, m.get("score"), best.get("score"), m), flush=True)
         return m
 
@@ -309,6 +316,22 @@ def tune(host, user, password, seconds=3.0, rounds=3, step=0.1,
             "baseline": base, "best": best, "best_config": best_cfg, "history": history}
 
 
+def wait_for_balance(host, user, password, timeout=90):
+    """升级后等待现场扶正，不发送启动或运动指令。"""
+    deadline = time.monotonic() + timeout
+    print("[loop] 等待校准完成后现场扶正，低电或超时将停止试参", flush=True)
+    while time.monotonic() < deadline:
+        status = api(host, user, password, "/api/status")
+        if status.get("battery_flag") == 3 or status.get("maintenance"):
+            raise RobotError("低电或维护模式，停止试参")
+        if status.get("role") != "app":
+            raise RobotError("APP 状态不可用，停止试参")
+        if status.get("robot_ready") and status.get("balancing", True):
+            return
+        time.sleep(0.5)
+    raise RobotError("等待平衡超时，停止试参")
+
+
 def run_loop(host, user, password, firmware, rounds, seconds, armed, persist, build):
     """连续闭环：编译 -> 升级 -> 评估 -> 调参 -> 固化，逐轮记录。"""
     logs = []
@@ -318,6 +341,7 @@ def run_loop(host, user, password, firmware, rounds, seconds, armed, persist, bu
         fw = build_app() if build else firmware
         if fw:
             entry["flash"] = flash(host, user, password, fw)
+            wait_for_balance(host, user, password)
         entry["metrics_before"] = metrics(sample(host, user, password, seconds))
         entry["tune"] = tune(host, user, password, seconds=seconds, rounds=2,
                              armed=armed, persist=(persist and r == rounds))

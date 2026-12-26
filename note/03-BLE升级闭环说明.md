@@ -86,7 +86,7 @@ py tools/ble_loop.py --address 10:BD:A3:5E:29:CD flash --firmware firmware/app_m
 
 维护版使用 `-DROBOT_OTA_MAINTENANCE`，不启动 WiFi 和 HTTP，跳过电机、舵机和传感器初始化，状态为 `maintenance=true`、`robot_ready=false`。用于验证升级，不做调参。正式版在 IMU 或任一 AS5600 缺失时也保留 BLE 服务并禁用驱动。升级校验通过只表示 APP 上线且镜像正确。做平衡测试前必须另查 `robot_ready=true`。
 
-**正式版可能在上电后立即驱动轮子和舵机。** 先固定车身、让车轮悬空并留足腿部活动空间，确认可以测试运动后再运行正式版升级命令。
+**正式版上电和 OTA 重启后会短暂转轮校准，完成后停轮待机。斜靠后扶正到 ±10° 内保持 0.2 秒才接管，低电拒启。** 先按原厂流程摆好车，保持静止，留足活动空间。只验证升级时使用维护版。详见 [运动控制与平衡实测](05-运动控制与平衡实测.md)。
 
 ```powershell
 py tools/build_ota.py app

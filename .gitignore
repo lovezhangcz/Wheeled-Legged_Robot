@@ -1,5 +1,4 @@
 # FootWheelRobot 二次开发仓库 · Git 过滤规则
-# 仓库根：D:/gitwork/FootWheelRobot/codework
 # 原则：只纳入源码、开发笔记与轻量文本；大体积硬件资料与编译产物不进仓库
 
 # 1. 编译 / 构建 / 编辑器产物
@@ -8,6 +7,8 @@
 .vscode/
 build/
 dist/
+# Arduino 导出的固件和整片 Flash 备份（可能含 NVS 配网数据）
+/firmware/
 *.bin
 *.elf
 *.hex
@@ -15,8 +16,10 @@ dist/
 *.o
 *.a
 *.obj
-*.pyc
+*.py[cod]
 __pycache__/
+.venv/
+.pytest_cache/
 *.swp
 *~
 
@@ -45,12 +48,16 @@ __pycache__/
 
 # 3. 密钥与本地私有配置（OTA 密码、设备密钥等禁止提交）
 .env
+.env.*
+!.env.example
 *.key
 *.pem
 secrets.*
 *.local
 
-# 4. 系统与临时文件
+# 4. 闭环调试记录、系统与临时文件
+/tools/loop_logs/
+*.log
 .DS_Store
 Thumbs.db
 desktop.ini
@@ -63,6 +70,7 @@ desktop.ini
 #   Wheeled-Legged_Robot/*.ino *.cpp *.h   —— 原厂基线代码
 #   boot/、app/                             —— 局域网 OTA 双工程源码与配置
 #   ble/                                    —— BLE 升级闭环共用协议与 GATT 模块
+#   tools/*.py                              —— 编译、配网、升级、调参与测试脚本
 #   partitions.csv                          —— 共用 8MB 分区表
 #   note/*.md                              —— 开发笔记
 #   .gitignore                             —— 本过滤规则

@@ -72,6 +72,21 @@ class FakeBoot:
 
 
 class TestOta(unittest.IsolatedAsyncioTestCase):
+    async def test_tune_restores_zero_on_balance_exit(self):
+        bot = AsyncMock()
+        bot.cmd.side_effect = [
+            {"angle_zero_low": 5.5}, *[{"balancing": True, "angle": 5.5}] * 3,
+            {"ok": True}, {"balancing": False, "angle": 5.5}, {"ok": True}]
+        args = Namespace(name="test", address="test", password="", samples=3,
+                         height="low", steps=[0.5], armed=True, persist=True)
+        with (patch.object(ble_loop, "find_device", AsyncMock(return_value=object())),
+              patch.object(ble_loop, "BleakClient"),
+              patch.object(ble_loop.BleRobot, "connect", AsyncMock(return_value=bot)),
+              patch("builtins.print")):
+            with self.assertRaisesRegex(RuntimeError, "停止试参"):
+                await ble_loop.cmd_tune(args)
+        bot.cmd.assert_awaited_with({"cmd": "config_set", "angle_zero_low": 5.5, "persist": False})
+
     async def test_gap_small_mtu_and_short_tail(self):
         boot = FakeBoot()
         boot.drop_once = 48

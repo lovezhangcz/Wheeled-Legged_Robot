@@ -16,12 +16,12 @@
     * 7. myBluetooth.h ：实现蓝牙通信功能,由用户个人自行开发。
 ************************************************************************************************************/
 #include <atomic>
+#include "BalanceGate.h"
 #include <SimpleFOC.h>
 #include <MPU6050_tockn.h>
 #include <myServo.h>
 #include "ble_ota.h"
 #include "OLED_Display.h"
-#include "OLED_Images.h"
 #include "PS2X_lib.h"
 #include "Voice_Module.h"
 #include "WebConfig.h"
@@ -107,7 +107,7 @@ PIDController pid_lqr_u(1, 0, 0, 100000, 8);
 
 LowPassFilter lpf_battery(0.1);  //电池电压低通滤波器对象
 
-OLED_Display oled(PIN_SDA_I2CONE, PIN_SCL_I2CONE);  // OLED显示屏对象，默认地址0x3C
+OLED_Display oled;  // OLED显示屏对象，默认地址0x3C
 
 HardwareSerial SerialTwo(1);  // 串口对象，默认串口不可占用
 
@@ -159,13 +159,13 @@ float YAW_gyro = 0;                // 偏航角速度（机器人转向速度）
 float YAW_angle = 0;               // 偏航角（机器人当前朝向角度）
 float YAW_angle_last = 0;          // 上一时刻的偏航角
 float YAW_angle_total = 0;         // 累积偏航角（记录机器人总转向角度）
-float YAW_angle_zero_point = -10;  // 偏航角零点
+float YAW_angle_zero_point = 0;    // 每次接管时重设偏航零点
 float YAW_output = 0;              // 偏航控制输出
 
 //逻辑处理标志位
 float robot_speed_curr = 0;  // 记录当前轮部转速
 float robot_speed_prev = 0;  // 记录上一时刻的轮部转速
-bool angleMonitorMode = false;  // 实时角度监控模式标志
+std::atomic<bool> angleMonitorMode{false};  // 实时角度监控模式标志
 
 // 舵机当前角度全局变量
 int current_Angle_servoL = SERVO_L_INIT_ANGLE;  // 左侧舵机当前角度
@@ -175,7 +175,7 @@ float target_speed;
 unsigned long lastTime_speed = 0;
 unsigned long motion_start_time = 0;
 uint8_t motion_flag = 0;
-uint8_t battery_status_flag = 0;  // 电池状态，1表示满电，2表示半电，3表示低电
+std::atomic<uint8_t> battery_status_flag{0};  // 电池状态，1表示满电，2表示半电，3表示低电
 
 typedef struct {                 //机器人状态结构体
   int rotation_factor = 0;       // 自转因子
@@ -193,6 +193,8 @@ typedef struct {                 //机器人状态结构体
 } ZHXRob;
 
 ZHXRob ZHXrob;
+BalanceGate balanceGate;
+std::atomic<bool> balancing{false};
 
 // ===================================================================初始化=====================================================================
 float getCurrentAngle() {
@@ -205,18 +207,61 @@ void setAngleMonitorMode(bool enabled) {
   Serial.println(enabled ? "ON" : "OFF");
 }
 
-// 上电默认禁止驱动。维护版和关键传感器缺失时仍可通过 BLE 反复升级。
+// 正式版自动初始化驱动；维护版及初始化失败时仍可通过 BLE 反复升级。
 std::atomic<bool> robotReady{false};
 
-/* 进入 BOOT 升级模式前的安全停车：停止电机输出并将舵机回中 */
-void otaAppStopMotors() {
+// 先关 PWM，再清掉 SimpleFOC 下一次 loopFOC 会使用的电压和旧指令。
+void stopBalance() {
+  if (motorL.enabled) motorL.disable();
+  if (motorR.enabled) motorR.disable();
+  motorL.target = motorR.target = 0;
+  motorL.voltage.q = motorR.voltage.q = 0;
+  motorL.voltage.d = motorR.voltage.d = 0;
+  balancing = false;
+  LQR_u = YAW_output = target_speed = 0;
+  motion_flag = 0;
+  ZHXrob = ZHXRob{};
   if (!robotReady) return;
-  motorL.disable();
-  motorR.disable();
-  motorL.target = 0;
-  motorR.target = 0;
-  servoL.setAngle(SERVO_L_INIT_ANGLE, 0);
-  servoR.setAngle(SERVO_R_INIT_ANGLE, 0);
+  HeightMode_Params(0);
+  current_Angle_servoL = SERVO_L_INIT_ANGLE;
+  current_Angle_servoR = SERVO_R_INIT_ANGLE;
+  servoL.setAngle(current_Angle_servoL, 0);
+  servoR.setAngle(current_Angle_servoR, 0);
+}
+
+void otaAppStopMotors() {
+  balanceGate.reset();
+  stopBalance();
+}
+
+void startBalance() {
+  // 待机时轮子和车身都可能被移动，以接管瞬间的位置和朝向作为新原点。
+  distance_zeropoint = LQR_distance;
+  YAW_angle_last = YAW_angle;
+  YAW_angle_total = YAW_angle_zero_point = 0;
+  robot_speed_curr = robot_speed_prev = LQR_speed;
+  lastTime_speed = RemoteRunTime_prev = millis();
+  pid_angle.reset();
+  pid_gyro.reset();
+  pid_speed.reset();
+  pid_distance.reset();
+  pid_yaw_angle.reset();
+  pid_yaw_gyro.reset();
+  pid_lqr_u.reset();
+  motorL.enable();
+  motorR.enable();
+  balancing = true;
+}
+
+// 低电开机时不执行带动力的校准，充电后重新上电，避免电压回弹时突然转轮。
+bool checkStartupBattery() {
+  uint32_t sum = 0;
+  for (int i = 0; i < 32; ++i) {
+    sum += analogRead(PIN_BATTERY);
+    delay(1);
+  }
+  battery_status_flag = batteryLevel(sum / 32.0f, 0, false);
+  return battery_status_flag != 3;
 }
 
 /* BLE 升级闭环通道：与局域网 HTTP API 共用 otaBleCommand 业务逻辑 */
@@ -288,11 +333,13 @@ void setup() {
     return;
   }
 
+  oled.init(&I2Cone);
+  if (!checkStartupBattery()) return;
   servoL.init();
   servoR.init();
-  oled.init(&I2Cone);
   mpu6050.begin();
   mpu6050.calcGyroOffsets(true);
+  if (otaAppPoll()) return;
 
   sensorL.init(&I2Cone);
   sensorR.init(&I2Ctwo);
@@ -304,8 +351,7 @@ void setup() {
   motorR.voltage_sensor_align = 6;
   driverL.voltage_power_supply = 7.4;
   driverR.voltage_power_supply = 7.4;
-  driverL.init();
-  driverR.init();
+  if (!driverL.init() || !driverR.init()) return;
 
   motorL.linkDriver(&driverL);
   motorR.linkDriver(&driverR);
@@ -324,16 +370,20 @@ void setup() {
 
   motorL.useMonitoring(Serial);
   motorR.useMonitoring(Serial);
-  motorL.init();
-  motorL.initFOC();
-  motorR.init();
-  motorR.initFOC();
-
-  while (millis() < 1000) {
-    while (voiceModule.available() > 0) {
-      char incomingChar = voiceModule.readCommand();
-    }
+  if (!checkStartupBattery()) return;
+  if (!motorL.init() || !motorL.initFOC()) {
+    otaAppStopMotors();
+    return;
   }
+  motorL.disable();
+  if (otaAppPoll() || !checkStartupBattery()) return;
+  if (!motorR.init() || !motorR.initFOC()) {
+    otaAppStopMotors();
+    return;
+  }
+
+  motorR.disable();
+  if (otaAppPoll() || !checkStartupBattery()) return;
 
   remoteErrorFlag = remote.config_gamepad(PS2_CLK, PS2_CMD, PS2_SEL, PS2_DAT);
 
@@ -354,9 +404,11 @@ void setup() {
   memcpy(height_mode_params[1].pid_i, robotConfig.high_pid_i, sizeof(robotConfig.high_pid_i));
   memcpy(height_mode_params[1].pid_d, robotConfig.high_pid_d, sizeof(robotConfig.high_pid_d));
 
-  HeightMode_Params(ZHXrob.height_mode);
-
-  RemoteRunTime_prev = millis();
+  // 校准期间 IMU 停采数秒，重新以当前重力方向初始化姿态，保留陀螺仪偏置。
+  mpu6050.begin();
+  HeightMode_Params(0);
+  servoL.setAngle(current_Angle_servoL, 0);
+  servoR.setAngle(current_Angle_servoR, 0);
   robotReady = true;
 }
 
@@ -364,7 +416,11 @@ void setup() {
 void loop() {
   if (otaAppPoll()) return;   // 收到升级请求：安全停车并重启进入 BOOT
 
-  if (!robotReady) { delay(5); return; }
+  if (!robotReady) {
+    if (battery_status_flag == 3) oled.update(3, false, false);
+    delay(2);
+    return;
+  }
 
   if (webConfig.hasUpdate()) {
     Serial.println("=== PARAM UPDATE RECEIVED!");
@@ -373,21 +429,37 @@ void loop() {
     webConfig.clearUpdateFlag();
   }
   
-  if (battery_status_flag == 3 || angleMonitorMode) {  //低电状态||实时角度监控模式，关停输出
-    mpu6050.update();     // IMU数据更新
-    Voltage_Detection();
-    LQR_angle = (float)mpu6050.getAngleY();  // 实时获取角度
-    motorL.target = 0;
-    motorR.target = 0;
-    servoL.setAngle(SERVO_L_INIT_ANGLE, 0);
-    servoR.setAngle(SERVO_R_INIT_ANGLE, 0);
-    LQR_u = 0;
-    YAW_output = 0;
+  mpu6050.update();
+  LQR_angle = mpu6050.getAngleY();
+  LQR_gyro = mpu6050.getGyroY();
+  YAW_angle = mpu6050.getAngleZ();
+  YAW_gyro = mpu6050.getGyroZ();
+  Voltage_Detection();
+  const uint8_t battery = battery_status_flag;
+  // MPU6050_tockn 在 I²C 读取失败时会把 -1 填入原始寄存器。
+  const bool imuOK = !(mpu6050.getRawAccX() == -1 && mpu6050.getRawAccY() == -1 &&
+                       mpu6050.getRawAccZ() == -1);
+  const bool allowed = imuOK && !angleMonitorMode && (battery == 1 || battery == 2);
+  const bool run = balanceGate.update(millis(), LQR_angle, mpu6050.getAngleX(),
+                                      mpu6050.getAccZ(), allowed);
+  if (!run && balancing) stopBalance();
+
+  // 待机时只读取编码器，及时丢弃语音命令，避免扶正后补执行。
+  if (!balancing) {
+    sensorL.update();
+    sensorR.update();
+    motorL.move();
+    motorR.move();
+    while (voiceModule.available()) voiceModule.readCommand();
+  }
+  LQR_distance = 0.5f * (-motorL.shaft_angle + motorR.shaft_angle);
+  LQR_speed = 0.5f * (-motorL.shaft_velocity + motorR.shaft_velocity);
+  if (!run) {
+    robot_speed_curr = LQR_speed;
+    oled.update(battery, false, false);
     return;
   }
-  
-  mpu6050.update();     // IMU数据更新
-  Voltage_Detection();  // 电压检测
+  if (!balancing) startBalance();
   Pseudo_LQR_Update();  // LQR自平衡控制
   YawSteer_Update();    // 偏航角控制
   VoiceCmd_Update();    // 语音指令更新
@@ -406,6 +478,7 @@ void loop() {
     RemoteCmd_Update();
     RemoteRunTime_prev = millis();
   }
+  oled.update(battery, true, ZHXrob.joy_y_curr || ZHXrob.joy_x_curr || ZHXrob.rotation_factor);
 }
 // ==================================================================运动控制=====================================================================
 
@@ -416,27 +489,6 @@ void loop() {
  *
  */
 void Pseudo_LQR_Update() {
-  // 静态变量跟踪第一次开机和平衡状态
-  static bool firstBoot = true;
-  static bool balanceAchieved = false;
-  static float originalAngleZeropoint = angle_zeropoint;
-
-  if (firstBoot && !balanceAchieved) {  // 第一次开机时使用临时重心值12,保证起身。
-    angle_zeropoint = 12.0;
-  }
-
-  LQR_distance = (0.5) * (-motorL.shaft_angle + motorR.shaft_angle);  //给负值是因为按照当前的电机接线，正转矩会向后转
-  LQR_speed = (0.5) * (-motorL.shaft_velocity + motorR.shaft_velocity);
-  LQR_angle = (float)mpu6050.getAngleY();
-  LQR_gyro = (float)mpu6050.getGyroY();
-
-
-  if (firstBoot && !balanceAchieved && abs(LQR_angle - angle_zeropoint) < 0.5 && abs(LQR_speed) < 5) {  // 检测开机后的平衡状态
-    balanceAchieved = true;
-    angle_zeropoint = originalAngleZeropoint;
-    firstBoot = false;
-  }
-
   //计算自平衡输出
   angle_control = pid_angle(LQR_angle - angle_zeropoint);
   gyro_control = pid_gyro(LQR_gyro);
@@ -497,15 +549,6 @@ void YawSteer_Update() {
  * @remark 计算并累加yaw轴角度变化，处理360°边界问题。
  */
 void YawAngle_Addup() {
-  YAW_angle = (float)mpu6050.getAngleZ();
-  YAW_gyro = (float)mpu6050.getGyroZ();
-
-  // 初始化YAW轴零点（如果尚未设置）
-  if (YAW_angle_zero_point == (-10))  // -10表示零点尚未初始化
-  {
-    YAW_angle_zero_point = YAW_angle;
-  }
-
   float yaw_angle_1, yaw_angle_2, yaw_addup_angle;
 
   // 计算两种可能的角度变化路径
@@ -627,48 +670,11 @@ void Emergency_Handle() {
 
 /*
  * @brief 电池电压检测函数
- * @remark 电池状态:1-满电、2-半电、3-低电，对应不同LED显示。
+ * @remark 电池状态:1-满电、2-半电、3-低电。
  */
 void Voltage_Detection() {
-  static unsigned long bootTime = 0;
-  if (bootTime == 0) {
-    bootTime = millis();
-  }
-  if (millis() - bootTime < 20000) {  // 第一次开机20S内不执行电量检测
-    return;
-  }
-  int batteryValue = analogRead(PIN_BATTERY);
-  float filteredBatteryValue = lpf_battery(batteryValue);
-  if (battery_status_flag == 1) {
-    if (filteredBatteryValue < 2380) {  // 切换到半电
-      oled.displayReversePicture(full_power);
-      battery_status_flag = 2;
-    }
-  } else if (battery_status_flag == 2) {
-    if (filteredBatteryValue > 2410) {  // 切换到满电
-      oled.displayReversePicture(full_power);
-      battery_status_flag = 1;
-    } else if (filteredBatteryValue < 2000) {  //切换到低电
-      oled.blink(low_power, 100);
-      battery_status_flag = 3;
-    }
-  } else if (battery_status_flag == 3) {
-    if (filteredBatteryValue > 2220) {  //切换到半电
-      oled.displayReversePicture(full_power);
-      battery_status_flag = 2;
-    }
-  } else {  // 初始状态
-    if (filteredBatteryValue > 2410) {
-      oled.displayReversePicture(full_power);
-      battery_status_flag = 1;
-    } else if (filteredBatteryValue > 2220) {
-      oled.displayReversePicture(full_power);
-      battery_status_flag = 2;
-    } else {
-      oled.blink(low_power, 100);
-      battery_status_flag = 3;
-    }
-  }
+  const float adc = lpf_battery(analogRead(PIN_BATTERY));
+  battery_status_flag = batteryLevel(adc, battery_status_flag, balancing);
 }
 
 // ==================================================================命令解析=====================================================================

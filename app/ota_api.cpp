@@ -24,8 +24,9 @@ extern float robot_speed_curr;
 extern float angle_zeropoint;
 extern int current_Angle_servoL;
 extern int current_Angle_servoR;
-extern uint8_t battery_status_flag;
-extern bool angleMonitorMode;
+extern std::atomic<uint8_t> battery_status_flag;
+extern std::atomic<bool> balancing;
+extern std::atomic<bool> angleMonitorMode;
 extern std::atomic<bool> robotReady;
 static char imageSha[65];
 
@@ -97,6 +98,8 @@ static String statusJson() {
   String json = "{";
   json += "\"role\":\"app\",\"ota_proto\":2,\"flash_mode\":\"dio\",";
   json += "\"sha256\":\"" + String(imageSha) + "\",";
+  json += "\"balancing\":" + String(balancing ? "true" : "false") + ",";
+  json += "\"battery_flag\":" + String((int)battery_status_flag) + ",";
   json += "\"robot_ready\":" + String(robotReady ? "true" : "false") + ",";
 #ifdef ROBOT_OTA_MAINTENANCE
   json += "\"maintenance\":true,\"ip\":\"0.0.0.0\",\"rssi\":0,";
@@ -120,6 +123,7 @@ static String telemetryJson() {
   if (!robotReady) return "{\"ok\":false,\"error\":\"robot not ready\"}";
   String json = "{";
   json += "\"role\":\"app\",\"t_ms\":" + String(millis()) + ",";
+  json += "\"balancing\":" + String(balancing ? "true" : "false") + ",";
   json += "\"angle\":" + num(LQR_angle) + ",";
   json += "\"gyro\":" + num(LQR_gyro) + ",";
   json += "\"speed\":" + num(LQR_speed) + ",";

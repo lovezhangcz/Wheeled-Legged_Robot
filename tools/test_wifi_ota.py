@@ -49,6 +49,31 @@ class ProvisionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class HttpOnlyTests(unittest.TestCase):
+    def test_wait_for_balance(self):
+        with (patch.object(robot_loop, "api", side_effect=[
+                dict(role="app", robot_ready=False, balancing=False),
+                dict(role="app", robot_ready=True, balancing=False),
+                dict(role="app", robot_ready=True, balancing=True), dict(battery_flag=3)]) as api,
+              patch.object(robot_loop.time, "sleep"), patch("builtins.print")):
+            robot_loop.wait_for_balance("host", None, None)
+            self.assertEqual(api.call_count, 3)
+            with self.assertRaises(robot_loop.RobotError):
+                robot_loop.wait_for_balance("host", None, None)
+
+    def test_standby_is_not_a_balance_sample(self):
+        active = [dict(angle=5.5, angle_zeropoint=5.5, balancing=True)] * 5
+        self.assertEqual(robot_loop.metrics(active)["score"], 0)
+        idle = active + [dict(angle=5.5, balancing=False)]
+        with (patch.object(robot_loop, "api", return_value={"low_p": [1]}) as api,
+              patch.object(robot_loop, "sample", side_effect=[idle, active, idle]),
+              patch.object(robot_loop.time, "sleep"), patch("builtins.print")):
+            with self.assertRaises(robot_loop.RobotError):
+                robot_loop.tune("host", None, None, armed=True)
+            self.assertEqual(api.call_count, 1)
+            with self.assertRaises(robot_loop.RobotError):
+                robot_loop.tune("host", None, None, armed=True)
+            self.assertEqual(api.call_args.kwargs["payload"], {"low_p": [1]})
+
     def test_verify_running_app_over_http(self):
         image = bytes(range(128))
         boot = dict(role="boot", boot_id="123")

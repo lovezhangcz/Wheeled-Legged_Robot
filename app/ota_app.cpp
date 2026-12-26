@@ -87,10 +87,12 @@ bool otaAppPoll() {
   }
 
   const uint32_t deadline = enterBootAt.load();
-  if (deadline && (int32_t)(millis() - deadline) >= 0) {
+  if (deadline) {
     otaEntering = true;
     if (stopMotorsCb != nullptr) stopMotorsCb();
-    delay(300);                       // 让电机驱动停止输出
+    // 先停机，再等另一核发完 BLE 或 HTTP 应答。
+    int32_t remaining = (int32_t)(deadline - millis());
+    delay(remaining > 300 ? remaining : 300);
     // 切换到 factory 会清空 otadata，在这之前可靠保存来源，供下一次 A/B 选槽。
     String current = otaCurrentPartition();
     Preferences prefs;

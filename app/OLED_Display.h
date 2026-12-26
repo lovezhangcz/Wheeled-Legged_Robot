@@ -1,33 +1,31 @@
-#ifndef OLED_DISPLAY_H
-#define OLED_DISPLAY_H
+#pragma once
 
 #include <Arduino.h>
 #include <Wire.h>
-#include "OLED_Images.h"
 
 class OLED_Display {
 public:
-    OLED_Display(uint8_t sdaPin, uint8_t sclPin, uint8_t addr = 0x3C);
     void init(TwoWire *wire);
-    void clear();
-    void full();
-    void displayPicture(const unsigned char *image);
-    void displayReversePicture(const unsigned char *image);
-    void blink(const unsigned char *image, uint16_t blinkCount = 5, uint16_t onTime = 500, uint16_t offTime = 500);
-    
-private:
-    static const uint8_t OLED_COLUMN_NUMBER = 128;
-    static const uint8_t OLED_LINE_NUMBER = 32;
-    static const uint8_t OLED_PAGE_NUMBER = OLED_LINE_NUMBER / 8;
-    uint8_t _addr;
-    uint8_t _sdaPin;
-    uint8_t _sclPin;
-    TwoWire *_wire;
-    void sendCommand(uint8_t command);
-    void sendData(uint8_t data);
-    void setColumn(uint8_t column);
-    void setPage(uint8_t page);
-    static const unsigned char OLED_INIT_CMD[];
-};
+    void update(uint8_t battery, bool balancing, bool moving);
 
-#endif
+private:
+    enum class Face { Sleep, Smile, Blink, Happy, Low, LowAlert };
+    static constexpr uint8_t address = 0x3C;
+    static constexpr size_t width = 128;
+    static constexpr size_t pages = 4;
+    static constexpr size_t chunk = 8;
+    TwoWire *bus = nullptr;
+    uint8_t frame[width * pages] = {};
+    uint8_t sent[width * pages] = {};
+    Face face = Face::Sleep;
+    uint8_t level = 0;
+    size_t cursor = 0;
+    bool positioned = false;
+    uint32_t lastWrite = 0;
+    uint32_t interval = 2;
+
+    template<size_t N> void draw(size_t x, const uint32_t (&sprite)[N]);
+    void render();
+    bool write(uint8_t control, const uint8_t *bytes, size_t count);
+    bool flushStep(bool force);
+};
