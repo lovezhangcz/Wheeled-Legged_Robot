@@ -56,6 +56,7 @@ ESP32-S3 的二级 bootloader 根据 `otadata` 决定启动哪个 app 分区。�
 - 开发板：`ESP32S3 Dev Module`
 - `USB CDC On Boot`: `Enabled`
 - `Flash Size`: `8MB`
+- `Flash Mode` 必须选 `DIO 80MHz`。本机 QIO 会导致运行时读取 Flash 错误，详见 04 第 7 节。
 - `Partition Scheme`: 选下面安装的自定义方案 `Robot OTA (Boot 2MB + 2x2.1MB APP)`
 - `PSRAM`: `Disabled`
 - 端口：主控板有两个 Type-C 口，烧录优先选丝印 `UART` 对应的 `USB-SERIAL CH340/CH343 (COMx)`（自动进下载模式最稳）；看 115200 串口日志则换插丝印 `USB` 对应的 `ESP32 Family Device (COMx)`。详表见 `04-固件编译与烧录记录.md` 5.1 节
@@ -90,7 +91,7 @@ APP 工程用 PlatformIO 时，先把 `code_ref/库文件/` 的 4 个 zip 解压
 
 1. 机器人**断电或平放**，数据 Type-C 线接主控板丝印 `UART` 的口（不是 `USB` 口，也不是底板「语音下载接口」4Pin 排针）；
 2. 选好自定义分区表，打开 `boot/boot.ino`，编译并上传（烧到 `factory / 0x10000`）；
-3. 打开串口监视器（115200），会看到 `ZHX_Robot_Boot / 12345678` 的配网 AP 和默认鉴权账号 `admin / 12345678`；
+3. 未配网时 BOOT 默认开启 BLE。稳定供电后，在 BOOT 运行时短按板载 BOOT 键打开 WiFi 热点。打开串口监视器（115200），会看到 `ZHX_Robot_Boot / 12345678` 的配网 AP 和默认鉴权账号 `admin / 12345678`；
 4. 手机或电脑连上该 AP，浏览器访问 `http://192.168.4.1/`，输入 `admin / 12345678`；
 5. 在「局域网/OTA 配网」填写家里路由器的 **2.4GHz** SSID/密码、OTA 登录密码（务必改掉默认）、静态 IP（需与路由器同网段，默认 `192.168.1.200`）、网关/掩码/DNS，保存后重启；
 6. 之后 BOOT 会连上路由器，串口打印 IP（如 `192.168.1.200`）和 `http://wheelrobot.local/`。

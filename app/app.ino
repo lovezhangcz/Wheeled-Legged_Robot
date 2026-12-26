@@ -15,6 +15,7 @@
     * 6. WebConfig.h ：实现网页配置功能。
     * 7. myBluetooth.h ：实现蓝牙通信功能,由用户个人自行开发。
 ************************************************************************************************************/
+#include <atomic>
 #include <SimpleFOC.h>
 #include <MPU6050_tockn.h>
 #include <myServo.h>
@@ -204,8 +205,14 @@ void setAngleMonitorMode(bool enabled) {
   Serial.println(enabled ? "ON" : "OFF");
 }
 
+// 上电默认禁止驱动。维护版和关键传感器缺失时仍可通过 BLE 反复升级。
+std::atomic<bool> robotReady{false};
+
 /* 进入 BOOT 升级模式前的安全停车：停止电机输出并将舵机回中 */
 void otaAppStopMotors() {
+  if (!robotReady) return;
+  motorL.disable();
+  motorR.disable();
   motorL.target = 0;
   motorR.target = 0;
   servoL.setAngle(SERVO_L_INIT_ANGLE, 0);
@@ -220,13 +227,17 @@ static const BleOtaHandlers bleAppHandlers = {
   nullptr
 };
 
+static bool sensorPresent(TwoWire &bus, uint8_t address) {
+  bus.beginTransmission(address);
+  return bus.endTransmission() == 0;
+}
+
 void setup() {
   Serial.begin(115200);
 
   webConfig.begin();
   webConfig.setAngleCallback(getCurrentAngle);
   webConfig.setMonitorModeCallback(setAngleMonitorMode);
-  webConfig.startWebTask();
   otaAppSetup(webConfig.getServer(), otaAppStopMotors);
   otaApiSetup(webConfig.getServer(), &webConfig);
   robotConfig = webConfig.getConfig();
@@ -252,24 +263,36 @@ void setup() {
   PEEK_ANGLE_DELTA_R = robotConfig.peek_angle_delta_r;
   SPIN_SPEED_RETIO = robotConfig.spin_speed_ratio;
   
+#ifndef ROBOT_OTA_MAINTENANCE
   Serial.printf("[OTA] APP IP: %s | AP IP: %s | running=%s\n",
                 WiFi.localIP().toString().c_str(),
                 WiFi.softAPIP().toString().c_str(),
                 otaCurrentPartition().c_str());
+#endif
   Serial.println("[OTA] 升级入口: /ota/enter  或长按板载 BOOT 键 3 秒");
 
+  bleOtaStart(&bleAppHandlers, "ZHX_TEC");
+  webConfig.startWebTask();
+#ifdef ROBOT_OTA_MAINTENANCE
+  Serial.println("[OTA] Maintenance build, actuators disabled");
+  return;
+#endif
   voiceModule.begin();
   delay(300);
 
-  I2Cone.begin(PIN_SDA_I2CONE, PIN_SCL_I2CONE, 400000UL);
-  I2Ctwo.begin(PIN_SDA_I2CTWO, PIN_SCL_I2CTWO, 400000UL);
+  if (!I2Cone.begin(PIN_SDA_I2CONE, PIN_SCL_I2CONE, 400000UL) ||
+      !I2Ctwo.begin(PIN_SDA_I2CTWO, PIN_SCL_I2CTWO, 400000UL) ||
+      !sensorPresent(I2Ctwo, MPU6050_ADDR) ||
+      !sensorPresent(I2Cone, 0x36) || !sensorPresent(I2Ctwo, 0x36)) {
+    Serial.println("[OTA] IMU or AS5600 missing, actuators disabled");
+    return;
+  }
 
   servoL.init();
   servoR.init();
   oled.init(&I2Cone);
   mpu6050.begin();
   mpu6050.calcGyroOffsets(true);
-  bleOtaStart(&bleAppHandlers, "ZHX_TEC");
 
   sensorL.init(&I2Cone);
   sensorR.init(&I2Ctwo);
@@ -334,12 +357,14 @@ void setup() {
   HeightMode_Params(ZHXrob.height_mode);
 
   RemoteRunTime_prev = millis();
+  robotReady = true;
 }
 
 // ===================================================================主循环=====================================================================
 void loop() {
-  bleOtaPoll();               // BLE 响应分片发送（不阻塞平衡控制）
   if (otaAppPoll()) return;   // 收到升级请求：安全停车并重启进入 BOOT
+
+  if (!robotReady) { delay(5); return; }
 
   if (webConfig.hasUpdate()) {
     Serial.println("=== PARAM UPDATE RECEIVED!");

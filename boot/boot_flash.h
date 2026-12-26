@@ -3,15 +3,16 @@
 #define BOOT_FLASH_H
 
 #include <Arduino.h>
+#include <esp_partition.h>
 #include <stddef.h>
 #include <stdint.h>
 
+String bootLastApp();
+const esp_partition_t *bootUpdateTarget();
 bool bootFlashBegin(uint32_t size, char *err, size_t errCap);  /* 提交请求，不阻塞 */
-bool bootFlashPoll(char *err, size_t errCap);   /* 主循环执行擦除；true=本次刚就绪 */
 bool bootFlashReady();
 bool bootFlashWrite(const uint8_t *data, size_t len, char *err, size_t errCap);
 bool bootFlashEnd(char *err, size_t errCap);   /* 校验并切换启动分区 */
 void bootFlashAbort();
-uint32_t bootFlashWritten();
 
 #endif

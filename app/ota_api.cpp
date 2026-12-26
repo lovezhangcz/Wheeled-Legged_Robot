@@ -2,9 +2,14 @@
 #include "ota_api.h"
 #include "ota_app.h"
 #include "ble_ota.h"
+#include <atomic>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(CONFIG_IDF_TARGET_ESP32S3) && !defined(CONFIG_ESPTOOLPY_FLASHMODE_DIO)
+#error "This board needs DIO 80 MHz (FlashMode=dio) for reliable OTA flash reads"
+#endif
 
 // 来自 app.ino 的实时状态变量
 extern float LQR_angle;
@@ -21,6 +26,8 @@ extern int current_Angle_servoL;
 extern int current_Angle_servoR;
 extern uint8_t battery_status_flag;
 extern bool angleMonitorMode;
+extern std::atomic<bool> robotReady;
+static char imageSha[65];
 
 static WebServer *apiServer = nullptr;
 static WebConfig *apiConfig = nullptr;
@@ -88,9 +95,16 @@ static String statusJson() {
   RobotNetConfig cfg;
   otaNetLoad(cfg);
   String json = "{";
-  json += "\"role\":\"app\",";
+  json += "\"role\":\"app\",\"ota_proto\":2,\"flash_mode\":\"dio\",";
+  json += "\"sha256\":\"" + String(imageSha) + "\",";
+  json += "\"robot_ready\":" + String(robotReady ? "true" : "false") + ",";
+#ifdef ROBOT_OTA_MAINTENANCE
+  json += "\"maintenance\":true,\"ip\":\"0.0.0.0\",\"rssi\":0,";
+#else
+  json += "\"maintenance\":false,";
   json += "\"ip\":\"" + WiFi.localIP().toString() + "\",";
   json += "\"rssi\":" + String(WiFi.RSSI()) + ",";
+#endif
   json += "\"running\":\"" + otaCurrentPartition() + "\",";
   json += "\"next_boot\":\"" + otaBootPartition() + "\",";
   json += "\"prev_slot\":\"" + otaPrevSlot() + "\",";
@@ -103,6 +117,7 @@ static String statusJson() {
 }
 
 static String telemetryJson() {
+  if (!robotReady) return "{\"ok\":false,\"error\":\"robot not ready\"}";
   String json = "{";
   json += "\"role\":\"app\",\"t_ms\":" + String(millis()) + ",";
   json += "\"angle\":" + num(LQR_angle) + ",";
@@ -239,6 +254,12 @@ static void handleApiOtaEnter() {
 }
 
 void otaApiSetup(WebServer *server, WebConfig *webConfig) {
+  uint8_t digest[32];
+  if (esp_partition_get_sha256(esp_ota_get_running_partition(), digest) == ESP_OK) {
+    for (unsigned i = 0; i < sizeof(digest); ++i) {
+      snprintf(imageSha + 2 * i, 3, "%02x", digest[i]);
+    }
+  }
   apiServer = server;
   apiConfig = webConfig;
   if (apiServer == nullptr || apiConfig == nullptr) return;

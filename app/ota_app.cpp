@@ -1,5 +1,6 @@
 /* ota_app.cpp —— APP 工程侧的局域网 OTA 入口 */
 #include "ota_app.h"
+#include <atomic>
 
 #define OTA_BOOT_KEY_PIN     0      // DevKitC-1 板载 BOOT 键（运行时作普通输入）
 #define OTA_KEY_HOLD_MS      3000
@@ -7,9 +8,9 @@
 
 static WebServer *otaServer = nullptr;
 static OtaStopMotorsCallback stopMotorsCb = nullptr;
-static uint32_t enterBootAt = 0;      // 0 = 未触发
+static std::atomic<uint32_t> enterBootAt{0};      // 0 = 未触发
 static uint32_t bootKeySince = 0;
-static bool otaEntering = false;
+static std::atomic<bool> otaEntering{false};
 
 static RobotNetConfig otaCfg() {
   RobotNetConfig cfg;
@@ -85,11 +86,22 @@ bool otaAppPoll() {
     bootKeySince = 0;
   }
 
-  if (enterBootAt != 0 && millis() >= enterBootAt) {
+  const uint32_t deadline = enterBootAt.load();
+  if (deadline && (int32_t)(millis() - deadline) >= 0) {
     otaEntering = true;
     if (stopMotorsCb != nullptr) stopMotorsCb();
     delay(300);                       // 让电机驱动停止输出
-    otaSetBootPartition("factory");   // 下次启动进入常驻 BOOT
+    // 切换到 factory 会清空 otadata，在这之前可靠保存来源，供下一次 A/B 选槽。
+    String current = otaCurrentPartition();
+    Preferences prefs;
+    bool saved = (current == "ota_0" || current == "ota_1") && prefs.begin(OTA_NVS_NAMESPACE, false);
+    if (saved) {
+      saved = prefs.putString("last_app", current) == current.length();
+      prefs.end();
+    }
+    if (!saved || !otaSetBootPartition("factory")) {
+      Serial.println("[OTA] Could not enter factory, restarting current APP");
+    }
     Serial.println("[OTA] Rebooting into BOOT...");
     esp_restart();
     return true;

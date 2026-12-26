@@ -3,7 +3,7 @@
  * 在兼容原厂 NUS 服务 (6E400001-...) 的基础上扩展：
  *   RX  6E400002-...  WRITE / WRITE_NR : JSON 命令（'\n' 结尾，支持分片）
  *   TX  6E400003-...  NOTIFY           : JSON 响应 / 遥测（自动按 MTU 分片）
- *   FW  6E400004-...  WRITE_NR         : 裸二进制固件分片（仅 BOOT 使用）
+ *   FW  6E400004-...  WRITE_NR         : LE32 文件偏移 + 固件分片（仅 BOOT 使用）
  *
  * 命令集（JSON）：
  *   {"cmd":"ping"}
@@ -11,8 +11,8 @@
  *   {"cmd":"status"} / {"cmd":"telemetry"}       APP 遥测
  *   {"cmd":"config"} / {"cmd":"config_set",...}  APP 参数
  *   {"cmd":"ota_enter"} / {"cmd":"bootapp"} / {"cmd":"rollback"} / {"cmd":"reboot"}
- *   {"cmd":"fw_begin","size":N,"crc":C}          BOOT 固件会话开始
- *   （经 FW 特征写满 N 字节）
+ *   {"cmd":"fw_begin","proto":2,"size":N,"crc":C}          BOOT 固件会话开始
+ *   {"cmd":"fw_sync"}                          每窗口确认累计字节数和 CRC
  *   {"cmd":"fw_end","reboot":true}               BOOT 校验并切换启动分区
  *   {"cmd":"fw_abort"}                           中止会话
  *

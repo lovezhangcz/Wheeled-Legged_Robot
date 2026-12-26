@@ -15,18 +15,23 @@ GATT 服务（兼容原厂 NUS）：
   6E400001-B5A3-F393-E0A9-E50E24DCCA9E  Service
   6E400002-...  RX  WRITE / WRITE_NR    JSON 命令
   6E400003-...  TX  NOTIFY              JSON 响应
-  6E400004-...  FW  WRITE_NR            裸二进制固件分片
+  6E400004-...  FW  WRITE_NR            LE32 文件偏移 + 固件分片
 """
 import argparse
 import asyncio
+import hashlib
 import json
 import math
+import struct
 import sys
 import time
 import zlib
+from contextlib import asynccontextmanager, suppress
+from pathlib import Path
 
 try:
     from bleak import BleakClient, BleakScanner
+    from bleak.exc import BleakError
 except ImportError:
     print("缺少 bleak，请先执行: pip install bleak", file=sys.stderr)
     sys.exit(2)
@@ -49,7 +54,8 @@ class BleRobot:
         self.authed = False
 
     async def connect(self):
-        await self.client.connect()
+        if not self.client.is_connected:
+            await self.client.connect()
         await self.client.start_notify(TX_UUID, self._on_notify)
         # 给设备一点时间完成 MTU 协商
         await asyncio.sleep(0.15)
@@ -85,7 +91,9 @@ class BleRobot:
 
     async def send(self, obj):
         payload = (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
-        await self.client.write_gatt_char(RX_UUID, payload, response=False)
+        for i in range(0, len(payload), self.chunk_size):
+            await asyncio.wait_for(self.client.write_gatt_char(
+                RX_UUID, payload[i:i + self.chunk_size], response=True), 10)
 
     async def recv(self, timeout=5.0, ignore_events=True):
         loop = asyncio.get_running_loop()
@@ -114,86 +122,81 @@ class BleRobot:
         if not self.authed:
             await self.auth()
 
-    async def flash(self, firmware_path, progress=True):
-        with open(firmware_path, "rb") as f:
-            image = f.read()
-        if not image:
-            raise ValueError("固件文件为空")
+    async def flash(self, image, progress=True):
         await self.ensure_auth()
-        crc = zlib.crc32(image) & 0xFFFFFFFF
-        chunk = self.chunk_size
-        t0 = time.time()
-        r = await self.cmd({"cmd": "fw_begin", "size": len(image), "crc": crc}, timeout=10)
-        if not r.get("ok"):
-            raise RuntimeError("fw_begin 失败: %s" % r)
+        crc = zlib.crc32(image)
+        t0 = time.monotonic()
+        ready = await self.cmd({"cmd": "fw_begin", "proto": 2,
+                                "size": len(image), "crc": crc}, timeout=10)
+        if (not ready.get("ok") or ready.get("action") != "fw_ready"
+                or ready.get("size") != len(image) or ready.get("crc") != crc):
+            raise RuntimeError(f"设备未就绪，请检查 BOOT 版本和分区 {ready}")
+        chunk = min(self.chunk_size, ready["mtu"] - 3) - 4
+        window = min(12, ready["window"])
+        if chunk <= 0 or window <= 0:
+            raise RuntimeError(f"错误的分片参数 {ready}")
         if progress:
-            print("MTU=%s, 分包=%d 字节, 总长=%d 字节, CRC=0x%08X" %
-                  (getattr(self.client, "mtu_size", "?"), chunk, len(image), crc), flush=True)
-            print("等待设备擦除 OTA 分区（fw_ready）...", flush=True)
-        deadline = time.time() + 120.0
-        while True:
-            remain = deadline - time.time()
-            if remain <= 0:
-                raise TimeoutError("等待 fw_ready 超时（擦除 OTA 分区未完成）")
-            try:
-                msg = await self.recv(min(5.0, remain), ignore_events=False)
-            except TimeoutError:
-                continue                      # 擦除 OTA 分区期间设备不会回话，继续等
-            if msg.get("action") == "fw_ready":
-                break
-            if msg.get("ok") is False:
-                raise RuntimeError("fw_ready 失败: %s" % msg)
+            print(f"MTU={ready['mtu']} 载荷={chunk} 窗口={window} "
+                  f"总长={len(image)} CRC32={crc:08x}", flush=True)
 
-        acked = 0
-        for i in range(0, len(image), chunk):
-            await self.client.write_gatt_char(FW_UUID, image[i:i + chunk], response=False)
-            # WRITE_NR 无流控：必须节流，否则 BLE 写入队列溢出导致设备丢包
-            await asyncio.sleep(0.008)
-            # 消费通知：设备报错立即中止，进度事件用于观测
-            while not self.queue.empty():
-                try:
-                    msg = self.queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
-                if msg.get("ok") is False:
-                    raise RuntimeError("设备报告错误: %s" % msg)
-                if msg.get("evt") == "fw_progress":
-                    acked = msg.get("written", acked)
-            if progress and (i // chunk) % 200 == 0:
-                print("  已发送 %d/%d (%.1f%%), 设备确认 %d" %
-                      (i + min(chunk, len(image) - i), len(image),
-                       100.0 * (i + chunk) / len(image), acked), flush=True)
+        acked = rolling = stalls = 0
+        report_at = 0
+        while acked < len(image):
+            end = min(len(image), acked + chunk * window)
+            for pos in range(acked, end, chunk):
+                packet = struct.pack("<I", pos) + image[pos:pos + chunk]
+                await asyncio.wait_for(self.client.write_gatt_char(
+                    FW_UUID, packet, response=False), 10)
+            # 控制帧和数据帧共用设备 FIFO。只接受已落盘的连续前缀。
+            ack = await self.cmd({"cmd": "fw_sync"}, timeout=10)
+            n = ack.get("written")
+            if (not ack.get("ok") or ack.get("action") != "fw_sync"
+                    or not isinstance(n, int) or not acked <= n <= end):
+                raise RuntimeError(f"无效的写入确认 {ack}")
+            rolling = zlib.crc32(image[acked:n], rolling)
+            if rolling != ack.get("crc"):
+                raise RuntimeError(f"偏移 {n} 累计 CRC 错误 {ack}")
+            stalls = stalls + 1 if n == acked else 0
+            if stalls >= 4:
+                raise RuntimeError(f"设备写入停在 {n}，已停止发送")
+            if n < end:
+                window = max(1, window // 2)
+                if progress:
+                    print(f"从 {n} 补发，窗口缩至 {window}", flush=True)
+            acked = n
+            if progress and (acked >= report_at or acked == len(image)):
+                print(f"  已确认 {acked}/{len(image)} ({acked / len(image):.1%})"
+                      f"  {time.monotonic() - t0:.1f}s", flush=True)
+                report_at = acked + 100000
 
-        # 最后一包后留出设备处理时间
-        await asyncio.sleep(0.5)
-        while not self.queue.empty():
-            try:
-                msg = self.queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-            if msg.get("ok") is False:
-                raise RuntimeError("设备报告错误: %s" % msg)
-            if msg.get("evt") == "fw_progress":
-                acked = msg.get("written", acked)
-        if progress:
-            print("发送完成，设备累计确认 %d/%d 字节" % (acked, len(image)), flush=True)
-
-        r = await self.cmd({"cmd": "fw_end", "reboot": True}, timeout=30)
-        if not r.get("ok"):
-            raise RuntimeError("fw_end 失败: %s" % r)
-        if progress:
-            print("写入完成，用时 %.1fs，设备即将重启进入 APP" % (time.time() - t0), flush=True)
-        return r
+        result = await self.cmd({"cmd": "fw_end", "reboot": True}, timeout=30)
+        if not result.get("ok") or result.get("action") != "fw_end" or not result.get("reboot"):
+            raise RuntimeError(f"提交固件失败 {result}")
+        return result
 
 
-async def find_device(name=DEFAULT_NAME, timeout=20.0):
+def read_image(path):
+    image = Path(path).read_bytes()
+    if (not 288 <= len(image) <= 0x220000 or image[0] != 0xE9
+            or image[12:14] != b"\x09\x00" or image[32:36] != b"\x32\x54\xcd\xab"
+            or image[23] != 1 or hashlib.sha256(image[:-32]).digest() != image[-32:]):
+        raise ValueError("需要带有效 SHA-256 的 ESP32-S3 APP 镜像，不能使用合并镜像")
+    if b'"ota_proto":2,"flash_mode":"dio"' not in image:
+        raise ValueError("缺少 APP 的 BLE OTA v2 标识，请勿刷入 BOOT 或旧 APP")
+    return image
+
+
+async def find_device(name=DEFAULT_NAME, timeout=20.0, address=None):
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     while loop.time() < deadline:
         devices = await BleakScanner.discover(timeout=2.0)
-        for d in devices:
-            if d.name == name:
-                return d
+        matches = [d for d in devices if d.name == name and
+                   (not address or d.address.lower() == address.lower())]
+        if len(matches) > 1:
+            raise RuntimeError("存在同名设备，请用 --address 指定目标")
+        if matches:
+            return matches[0]
         await asyncio.sleep(0.3)
     return None
 
@@ -208,69 +211,117 @@ async def cmd_scan(args):
         print("未发现目标设备；确认机器人已上电、BLE 广播开启")
 
 
+@asynccontextmanager
+async def connection(args, role=None):
+    """每次重启重新发现同一台设备，重试瞬时连接错误。写入过程绝不隐式重放。"""
+    deadline = time.monotonic() + getattr(args, "wait", 30)
+    last = "未发现广播"
+    while time.monotonic() < deadline:
+        d = await find_device(args.name, 2, args.address)
+        if not d:
+            continue
+        args.address = d.address
+        bot = BleRobot(BleakClient(d, timeout=10), args.password)
+        try:
+            await asyncio.wait_for(bot.connect(), 15)
+            ping = await bot.cmd({"cmd": "ping"})
+            if role and ping.get("role") != role:
+                raise ConnectionError(f"仍处于 {ping.get('role')} 模式")
+            await bot.auth()
+            status = await bot.cmd({"cmd": "status"})
+            if status.get("role") != ping.get("role") or status.get("role") not in ("app", "boot"):
+                raise RuntimeError(f"设备角色异常 {status}")
+        except (BleakError, OSError, asyncio.TimeoutError) as exc:
+            last = repr(exc)
+            await bot.disconnect()
+            await asyncio.sleep(0.5)
+            continue
+        except BaseException:
+            await bot.disconnect()
+            raise
+        try:
+            yield bot, status
+        finally:
+            await bot.disconnect()
+        return
+    raise TimeoutError(f"连接 {args.address or args.name} {role or ''} 超时，{last}")
+
+
 async def cmd_probe(args):
-    d = await find_device(args.name)
-    if d is None:
-        print("未找到 %s" % args.name)
-        return 1
-    async with BleakClient(d.address) as client:
-        bot = await BleRobot(client, args.password).connect()
-        ping = await bot.cmd({"cmd": "ping"})
-        print("ping:", json.dumps(ping, ensure_ascii=False))
-        await bot.auth()
-        st = await bot.cmd({"cmd": "status"})
-        print("status:", json.dumps(st, ensure_ascii=False))
+    async with connection(args) as (bot, status):
+        print(args.address, "MTU", bot.client.mtu_size)
+        print("status:", json.dumps(status, ensure_ascii=False))
     return 0
 
 
-async def cmd_flash(args):
-    d = await find_device(args.name, timeout=args.wait)
-    if d is None:
-        print("未找到 %s" % args.name)
-        return 1
-    # 先连接一次判断当前角色；如果已经是 BOOT 则直接刷
-    async with BleakClient(d.address) as client:
-        bot = await BleRobot(client, args.password).connect()
-        ping = await bot.cmd({"cmd": "ping"})
-        role = ping.get("role", "?")
-        print("当前角色:", role, "MTU:", getattr(client, "mtu_size", "?"))
-        if role == "app":
-            await bot.auth()
-            r = await bot.cmd({"cmd": "ota_enter"})
-            print("请求进入 BOOT:", r)
-        await bot.disconnect()
+async def push_image(bot, status, image, source):
+    target = status.get("target")
+    offsets = {"ota_0": 0x210000, "ota_1": 0x430000}
+    if (status.get("proto") != 2 or status.get("running") != "factory"
+            or target not in offsets or status.get("offset") != offsets[target]
+            or target == source or target == status.get("last_app")):
+        raise RuntimeError(f"需要新版 factory BOOT 和非当前目标槽 {status}")
+    print(f"BOOT -> {target}", flush=True)
+    try:
+        await bot.flash(image)
+    except Exception:
+        if bot.client.is_connected:
+            with suppress(Exception):
+                await asyncio.wait_for(bot.cmd({"cmd": "fw_abort"}), 3)
+        raise
+    return target
 
-    # 等待设备重启并重新广播（BOOT 与 APP 同名 ZHX_TEC）
-    print("等待 BOOT 重新广播...", flush=True)
-    await asyncio.sleep(2.0)
-    d2 = await find_device(args.name, timeout=args.wait)
-    if d2 is None:
-        print("超时：未发现重启后的 BLE 广播")
-        return 1
-    async with BleakClient(d2.address) as client:
-        bot = await BleRobot(client, args.password).connect()
-        ping = await bot.cmd({"cmd": "ping"})
-        print("重连角色:", ping.get("role"))
-        if ping.get("role") != "boot":
-            if not args.force:
-                print("当前不是 BOOT 角色，拒绝直接写分区（加 --force 可跳过检查）")
-                return 1
-        await bot.flash(args.firmware)
+
+def verify_app(status, target, image):
+    if (status.get("role") != "app" or status.get("ota_proto") != 2
+            or status.get("running") != target or status.get("next_boot") != target
+            or status.get("sha256") != image[-32:].hex()):
+        raise RuntimeError(f"重启后 APP 分区或镜像不符，预期 {target}，实际 {status}")
+
+
+async def cmd_flash(args):
+    image = read_image(args.firmware)
+    previous = None
+    for i in range(args.repeat):
+        target = source = None
+        async with connection(args) as (bot, status):
+            print(f"[{i+1}/{args.repeat}] {args.address} 当前 {status['running']}", flush=True)
+            if previous:
+                verify_app(status, previous, image)
+            if status["role"] == "app":
+                source = status["running"]
+                result = await bot.cmd({"cmd": "ota_enter"})
+                if not result.get("ok") or not result.get("reboot"):
+                    raise RuntimeError(f"进入 BOOT 失败 {result}")
+            else:
+                target = await push_image(bot, status, image, source)
+        if not target:
+            await asyncio.sleep(2.5)
+            async with connection(args, "boot") as (bot, status):
+                target = await push_image(bot, status, image, source)
+        print("等待重启并校验 APP...", flush=True)
+        await asyncio.sleep(2.5)
+        async with connection(args, "app") as (_, status):
+            verify_app(status, target, image)
+            previous = target
+            print("验证成功", json.dumps(status, ensure_ascii=False), flush=True)
     return 0
 
 
 async def cmd_telemetry(args):
-    d = await find_device(args.name)
+    d = await find_device(args.name, address=args.address)
     if d is None:
         print("未找到 %s" % args.name)
         return 1
-    async with BleakClient(d.address) as client:
+    async with BleakClient(d) as client:
         bot = await BleRobot(client, args.password).connect()
         await bot.auth()
         end = time.time() + args.seconds
         samples = []
         while time.time() < end:
             r = await bot.cmd({"cmd": "telemetry"})
+            if r.get("ok") is False:
+                raise RuntimeError(f"遥测不可用 {r}")
             if r.get("role") == "app" and "angle" in r:
                 samples.append(float(r["angle"]))
                 print("t=%s angle=%.3f gyro=%.3f lqr_u=%.3f" %
@@ -283,11 +334,11 @@ async def cmd_telemetry(args):
 
 
 async def cmd_config(args):
-    d = await find_device(args.name)
+    d = await find_device(args.name, address=args.address)
     if d is None:
         print("未找到 %s" % args.name)
         return 1
-    async with BleakClient(d.address) as client:
+    async with BleakClient(d) as client:
         bot = await BleRobot(client, args.password).connect()
         await bot.auth()
         if args.set:
@@ -307,11 +358,11 @@ async def cmd_config(args):
 
 async def cmd_tune(args):
     """BLE 坐标下降试调 angle_zero_low / angle_zero_high"""
-    d = await find_device(args.name)
+    d = await find_device(args.name, address=args.address)
     if d is None:
         print("未找到 %s" % args.name)
         return 1
-    async with BleakClient(d.address) as client:
+    async with BleakClient(d) as client:
         bot = await BleRobot(client, args.password).connect()
         await bot.auth()
         cfg = await bot.cmd({"cmd": "config"})
@@ -323,7 +374,9 @@ async def cmd_tune(args):
             vals = []
             for _ in range(max(3, args.samples)):
                 r = await asyncio.wait_for(bot.cmd({"cmd": "telemetry"}), 5.0)
-                vals.append(float(r.get("angle", 0)))
+                if "angle" not in r:
+                    raise RuntimeError(f"遥测不可用 {r}")
+                vals.append(float(r["angle"]))
             return math.sqrt(sum(v * v for v in vals) / len(vals))
 
         for target in (["angle_zero_low", "angle_zero_high"] if args.height == "both" else ["angle_zero_%s" % args.height]):
@@ -365,6 +418,7 @@ async def main_async(args):
 def main():
     p = argparse.ArgumentParser(description="轮腿机器人 BLE 升级闭环")
     p.add_argument("--name", default=DEFAULT_NAME, help="BLE 设备名（默认 ZHX_TEC）")
+    p.add_argument("--address", help="指定 BLE 地址，重启后锁定同一设备")
     p.add_argument("--pass", dest="password", default=DEFAULT_PASS, help="OTA 密码")
     sub = p.add_subparsers(dest="action", required=True)
 
@@ -372,8 +426,8 @@ def main():
     sub.add_parser("probe")
     f = sub.add_parser("flash")
     f.add_argument("--firmware", required=True)
-    f.add_argument("--wait", type=float, default=25.0)
-    f.add_argument("--force", action="store_true")
+    f.add_argument("--wait", type=float, default=45.0)
+    f.add_argument("--repeat", type=int, default=1, help="连续完整升级及重启校验次数")
     t = sub.add_parser("telemetry")
     t.add_argument("--seconds", type=float, default=3.0)
     t.add_argument("--interval", type=float, default=0.25)
@@ -389,6 +443,8 @@ def main():
     u.add_argument("--persist", action="store_true")
 
     args = p.parse_args()
+    if args.action == "flash" and args.repeat < 1:
+        p.error("--repeat 必须大于零")
     try:
         rc = asyncio.run(main_async(args))
     except KeyboardInterrupt:

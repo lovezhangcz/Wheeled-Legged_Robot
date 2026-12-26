@@ -1,5 +1,6 @@
 #include "WebConfig.h"
 #include "ota_common.h"
+#include "ble_ota.h"
 
 const char* AP_SSID = "ZHX_Robot";
 const char* AP_PASSWORD = "12345678";
@@ -16,6 +17,9 @@ WebConfig::WebConfig() {
 void WebConfig::begin() {
   Serial.println("WebConfig starting...");
 
+#ifdef ROBOT_OTA_MAINTENANCE
+  loadConfig();
+#else
   // 局域网 OTA 改造：优先使用 boot 页面写入的共享 WiFi 配置连路由器；
   // 未配网或连接失败时回退原厂 AP，保证始终可以本地调参。
   RobotNetConfig netCfg;
@@ -46,6 +50,7 @@ void WebConfig::begin() {
   Serial.println(WiFi.localIP());
   Serial.print("AP IP: ");
   Serial.println(WiFi.softAPIP());
+#endif
 }
 
 WebServer* WebConfig::getServer() {
@@ -64,7 +69,7 @@ void WebConfig::startWebTask() {
   xTaskCreatePinnedToCore(
     webTask,
     "WebTask",
-    8192,
+    12288,
     this,
     1,
     &webTaskHandle,
@@ -76,7 +81,10 @@ void WebConfig::webTask(void *pvParameters) {
   WebConfig *webConfig = static_cast<WebConfig*>(pvParameters);
   
   for (;;) {
+    bleOtaPoll();
+#ifndef ROBOT_OTA_MAINTENANCE
     webConfig->server->handleClient();
+#endif
     vTaskDelay(pdMS_TO_TICKS(1));
   }
 }

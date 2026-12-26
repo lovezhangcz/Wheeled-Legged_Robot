@@ -1,7 +1,7 @@
 /* =============================================================================
  * 桌面双轮足机器人 —— BOOT 常驻局域网 OTA 升级器
  * -----------------------------------------------------------------------------
- * 分区表：partitions.csv（factory = 本工程，ota_0 / ota_1 = APP 双槽，各 2.5MB）
+ * 分区表：partitions.csv（factory = 本工程，ota_0 / ota_1 = APP 双槽，各 2176KB）
  * 首次烧录：USB-C 烧本工程到 factory (0x10000)，同时烧入自定义分区表。
  * 工作流程：
  *   1) 上电运行 boot，连接共同局域网（优先静态 IP，便于 boot/app 用同一地址）；
@@ -15,7 +15,9 @@
 #include "ota_common.h"
 #include "boot_flash.h"
 #include "ble_ota.h"
-#include <BLEDevice.h>
+#if defined(CONFIG_IDF_TARGET_ESP32S3) && !defined(CONFIG_ESPTOOLPY_FLASHMODE_DIO)
+#error "This board needs DIO 80 MHz (FlashMode=dio) for reliable OTA flash reads"
+#endif
 
 #define BOOT_AP_SSID   "ZHX_Robot_Boot"
 #define BOOT_AP_PASS   OTA_DEFAULT_AP_PASS
@@ -25,6 +27,7 @@ WebServer server(80);
 RobotNetConfig netCfg;
 bool hasNetCfg = false;
 bool wifiConnected = false;
+static bool webStarted = false;
 
 // 升级状态
 static esp_ota_handle_t otaHandle = 0;
@@ -164,7 +167,7 @@ static void handleUpload(HTTPUpload &upload) {
       return;
     }
     // 自动选择另一个 OTA app 分区（A/B 轮换）
-    updateTarget = esp_ota_get_next_update_partition(nullptr);
+    updateTarget = bootUpdateTarget();
     if (updateTarget == nullptr) {
       updateResult = "<span class='bad'>找不到可用的 OTA 分区，请检查分区表</span>";
       return;
@@ -175,7 +178,7 @@ static void handleUpload(HTTPUpload &upload) {
       return;
     }
     // 记录升级前的启动槽位，便于回滚
-    String before = otaBootPartition();
+    String before = bootLastApp();
     if (before == "ota_0" || before == "ota_1") otaSetPrevSlot(before);
 
     esp_err_t err = esp_ota_begin(updateTarget, OTA_SIZE_UNKNOWN, &otaHandle);
@@ -205,6 +208,11 @@ static void handleUpload(HTTPUpload &upload) {
     return;
   }
 
+  if (upload.status == UPLOAD_FILE_ABORTED && uploadStarted) {
+    esp_ota_abort(otaHandle);
+    uploadStarted = uploadAuthorized = false;
+    return;
+  }
   if (upload.status == UPLOAD_FILE_END) {
     if (!uploadAuthorized || !uploadStarted) return;
     esp_err_t err = esp_ota_end(otaHandle);
@@ -249,7 +257,7 @@ static void handleUpdatePost() {
 
 static void handleBootApp() {
   if (!otaCheckAuth(server, netCfg)) return;
-  String cur = otaBootPartition();
+  String cur = bootLastApp();
   String target;
   if (cur == "ota_0" || cur == "ota_1") {
     target = cur;
@@ -361,7 +369,7 @@ static void handleApiFlash() {
 
 static void handleApiBootApp() {
   if (!otaCheckAuth(server, netCfg)) return;
-  String cur = otaBootPartition();
+  String cur = bootLastApp();
   String target = (cur == "ota_0" || cur == "ota_1") ? cur
                 : ((otaPrevSlot() == "ota_0" || otaPrevSlot() == "ota_1") ? otaPrevSlot() : "ota_0");
   bool ok = otaSetBootPartition(target.c_str());
@@ -383,15 +391,17 @@ static void handleApiRollback() {
 
 static bool bleBootCommand(const char *json, char *reply, size_t cap) {
   if (strstr(json, "\"status\"") != nullptr) {
+    const auto *target = bootUpdateTarget();
     snprintf(reply, cap,
-             "{\"role\":\"boot\",\"ip\":\"%s\",\"rssi\":%d,\"running\":\"%s\","
+             "{\"role\":\"boot\",\"proto\":2,\"target\":\"%s\",\"last_app\":\"%s\",\"offset\":%u,\"ip\":\"%s\",\"rssi\":%d,\"running\":\"%s\","
              "\"next_boot\":\"%s\",\"prev_slot\":\"%s\",\"build\":\"%s %s\","
              "\"uptime_ms\":%u,\"ble_mtu\":%u,\"mdns\":\"%s.local\"}",
-             (wifiConnected ? WiFi.localIP().toString() : WiFi.softAPIP().toString()).c_str(),
+             target ? target->label : "", bootLastApp().c_str(), target ? (unsigned)target->address : 0,
+             !webStarted ? "0.0.0.0" : (wifiConnected ? WiFi.localIP().toString() : WiFi.softAPIP().toString()).c_str(),
              wifiConnected ? WiFi.RSSI() : 0,
              otaCurrentPartition().c_str(), otaBootPartition().c_str(),
              otaPrevSlot().c_str(), __DATE__, __TIME__, (unsigned)millis(),
-             (unsigned)BLEDevice::getMTU(), netCfg.mdnsName);
+             (unsigned)bleOtaMtu(), netCfg.mdnsName);
     return true;
   }
   if (strstr(json, "\"net_set\"") != nullptr) {
@@ -422,7 +432,7 @@ static bool bleBootCommand(const char *json, char *reply, size_t cap) {
     return true;
   }
   if (strstr(json, "\"bootapp\"") != nullptr) {
-    String cur = otaBootPartition();
+    String cur = bootLastApp();
     String target = (cur == "ota_0" || cur == "ota_1") ? cur
                   : ((otaPrevSlot() == "ota_0" || otaPrevSlot() == "ota_1") ? otaPrevSlot() : "ota_0");
     bool ok = otaSetBootPartition(target.c_str());
@@ -449,6 +459,7 @@ static bool bleBootCommand(const char *json, char *reply, size_t cap) {
 
 static int bleBootFwBegin(uint32_t size, uint32_t crc, char *err, size_t cap) {
   (void)crc;   /* CRC 由 ble_proto 层累计并在 fw_end 校验 */
+  if (rebootPending || uploadStarted) { snprintf(err, cap, "busy"); return -1; }
   return bootFlashBegin(size, err, cap) ? 0 : -1;
 }
 static int bleBootFwWrite(const uint8_t *data, size_t len, char *err, size_t cap) {
@@ -471,12 +482,8 @@ static const BleOtaHandlers bleBootHandlers = {
   nullptr
 };
 
-void setup() {
-  Serial.begin(115200);
-  delay(200);
-  pinMode(BOOT_LED_PIN, OUTPUT);
-
-  hasNetCfg = otaNetLoad(netCfg);
+static void startWeb() {
+  webStarted = true;
   if (hasNetCfg) {
     wifiConnected = otaNetConnect(netCfg, OTA_CONNECT_TIMEOUT_MS, BOOT_AP_SSID, BOOT_AP_PASS);
   } else {
@@ -507,24 +514,27 @@ void setup() {
   Serial.printf("[OTA] Auth user: %s | pass: %s (change on /wifi page)\n",
                 netCfg.otaUser, netCfg.otaPassword);
 
-  /* BLE 近场升级通道（与 WiFi 共存，无路由器也能完成 OTA 闭环） */
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+  pinMode(BOOT_LED_PIN, OUTPUT);
+  pinMode(0, INPUT_PULLUP);
+  hasNetCfg = otaNetLoad(netCfg);
+  // 仅 USB 供电时双射频启动会引起欠压复位。未配网时优先 BLE，短按 BOOT 开热点。
+  if (hasNetCfg) startWeb();
   bleOtaStart(&bleBootHandlers, "ZHX_TEC");
 }
 
 void loop() {
-  server.handleClient();
-  bleOtaPoll();
-
-  /* OTA 分区擦除放在主循环执行：BLE 回调内擦除会阻塞 BLE 栈数十秒 */
-  static char flashErr[128];
-  flashErr[0] = 0;
-  if (bootFlashPoll(flashErr, sizeof(flashErr))) {
-    bleOtaNotify("{\"ok\":true,\"action\":\"fw_ready\"}");
-  } else if (flashErr[0]) {
-    char msg[200];
-    snprintf(msg, sizeof(msg), "{\"ok\":false,\"error\":\"fw_begin:%s\"}", flashErr);
-    bleOtaNotify(msg);
+  // 固件会话独占 Flash。BLE 回调只入队，避免与 HTTP 上传并发操作分区。
+  if (!bootFlashReady() && !rebootPending) {
+    if (!webStarted && digitalRead(0) == LOW) startWeb();
+    if (webStarted) server.handleClient();
   }
+  bleOtaPoll();
+  if (!bleOtaConnected()) delay(2);
 
   // AP 模式慢闪指示；局域网连接常亮
   static uint32_t lastBlink = 0;

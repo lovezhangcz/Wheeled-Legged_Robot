@@ -7,6 +7,7 @@
 #include <BLEServer.h>
 #include <BLEUtils.h>
 #include <BLE2902.h>
+#include <atomic>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,12 +19,23 @@
 #define BLE_NUS_FW_UUID      "6E400004-B5A3-F393-E0A9-E50E24DCCA9E"
 
 #define BLE_TX_QUEUE_SIZE    2048
-#define BLE_PROGRESS_EVERY   32
+// GATT 回调不能等待擦写。每个窗口最多 12 个数据帧和 1 个同步请求。
+struct RxFrame {
+  uint32_t generation;
+  bool firmware;
+  uint16_t len;
+  uint8_t bytes[512];
+};
+static QueueHandle_t gRxQueue;
+static std::atomic<uint32_t> gGeneration{0};
+static std::atomic<uint16_t> gMtu{23};
+static uint32_t gLastActivity;
+static constexpr unsigned WINDOW = 12;
 
 static const BleOtaHandlers *gHandlers = nullptr;
 static BLEServer *gServer = nullptr;
 static BLECharacteristic *gTxChar = nullptr;
-static bool gConnected = false;
+static std::atomic<bool> gConnected{false};
 static bool gAuthed = false;
 static ble_line_t gRxLine;
 static ble_fw_state_t gFw;
@@ -116,7 +128,7 @@ bool bleJsonString(const char *s, const char *key, char *out, size_t cap) {
 /* ---------------- TX 队列 ---------------- */
 
 static uint16_t maxPayload() {
-  uint16_t mtu = BLEDevice::getMTU();
+  uint16_t mtu = gMtu.load();
   if (mtu < 26) mtu = 23;        /* 默认 MTU 23 -> 有效 20 字节 */
   uint16_t p = (uint16_t)(mtu - 3);
   return p > BLE_PROTO_MAX_TX ? BLE_PROTO_MAX_TX : p;
@@ -134,7 +146,7 @@ bool bleOtaNotify(const char *jsonLine) {
   return true;
 }
 
-void bleOtaPoll() {
+static void sendNext() {
   if (!gTxChar || !gConnected) return;
   if (gTxOff >= gTxLen) { gTxLen = gTxOff = 0; return; }
   uint8_t chunk[BLE_PROTO_MAX_TX];
@@ -158,21 +170,22 @@ static void replyError(const char *code, const char *msg) {
 
 static void handleCommand(const char *line) {
   if (!gHandlers || !line || line[0] == '\0') return;
+  char cmd[32];
+  if (!bleJsonString(line, "cmd", cmd, sizeof(cmd))) { replyError("cmd", "missing"); return; }
   char reply[1800];
   reply[0] = '\0';
 
   /* 1) 通用命令 */
-  if (strncmp(line, "{\"cmd\":\"ping\"", 14) == 0 ||
-      strstr(line, "\"ping\"") != nullptr) {
+  if (!strcmp(cmd, "ping")) {
     snprintf(reply, sizeof(reply),
              "{\"ok\":true,\"role\":\"%s\",\"authed\":%s,\"mtu\":%u,\"fw_active\":%u}",
              gHandlers->role, gAuthed ? "true" : "false",
-             (unsigned)BLEDevice::getMTU(), (unsigned)gFw.active);
+             (unsigned)gMtu.load(), (unsigned)gFw.active);
     bleOtaNotify(reply);
     return;
   }
 
-  if (strstr(line, "\"auth\"") != nullptr) {
+  if (!strcmp(cmd, "auth")) {
     RobotNetConfig cfg;
     otaNetLoad(cfg);
     char pass[65] = {0};
@@ -193,15 +206,32 @@ static void handleCommand(const char *line) {
   }
 
   /* 未鉴权仅允许 ping / auth / status */
-  bool isStatus = (strstr(line, "\"status\"") != nullptr);
+  bool isStatus = !strcmp(cmd, "status");
   if (!gAuthed && !isStatus) {
     replyError("auth", "send auth first");
     return;
   }
 
+  if (!strcmp(cmd, "fw_sync")) {
+    if (!gFw.active) { replyError("fw", "no active session"); return; }
+    snprintf(reply, sizeof(reply),
+             "{\"ok\":true,\"action\":\"fw_sync\",\"written\":%u,\"crc\":%u}",
+             (unsigned)gFw.received, (unsigned)gFw.crc);
+    bleOtaNotify(reply);
+    return;
+  }
+  if (gFw.active && strcmp(cmd, "fw_end") && strcmp(cmd, "fw_abort")) {
+    replyError("fw", "session active");
+    return;
+  }
+
   /* 2) 固件会话命令（BOOT） */
-  if (strstr(line, "\"fw_begin\"") != nullptr) {
+  if (!strcmp(cmd, "fw_begin")) {
     if (!gHandlers->onFwBegin) { replyError("fw", "role has no flash"); return; }
+    uint32_t proto = 0;
+    if (!bleJsonUInt(line, "proto", proto) || proto != 2) {
+      replyError("fw", "use proto 2"); return;
+    }
     uint32_t size = 0, crc = 0;
     if (!bleJsonUInt(line, "size", size) || size == 0 ||
         !bleJsonUInt(line, "crc", crc)) {
@@ -217,13 +247,13 @@ static void handleCommand(const char *line) {
     gExpectedCrc = crc;
     ble_fw_begin(&gFw, size, crc);
     snprintf(reply, sizeof(reply),
-             "{\"ok\":true,\"action\":\"fw_begin\",\"size\":%u,\"crc\":%u,\"mtu\":%u}",
-             (unsigned)size, (unsigned)crc, (unsigned)BLEDevice::getMTU());
+             "{\"ok\":true,\"action\":\"fw_ready\",\"window\":%u,\"size\":%u,\"crc\":%u,\"mtu\":%u}",
+             WINDOW, (unsigned)size, (unsigned)crc, (unsigned)gMtu.load());
     bleOtaNotify(reply);
     return;
   }
 
-  if (strstr(line, "\"fw_end\"") != nullptr) {
+  if (!strcmp(cmd, "fw_end")) {
     if (!gFw.active) { replyError("fw", "no active session"); return; }
     if (!ble_fw_complete(&gFw)) {
       snprintf(reply, sizeof(reply),
@@ -244,7 +274,7 @@ static void handleCommand(const char *line) {
     bool reboot = true;
     bleJsonBool(line, "reboot", reboot);
     char err[160] = {0};
-    int rc = gHandlers->onFwEnd && gHandlers->onFwEnd(reboot, err, sizeof(err));
+    int rc = gHandlers->onFwEnd ? gHandlers->onFwEnd(reboot, err, sizeof(err)) : -1;
     ble_fw_abort(&gFw);
     gExpectedCrc = 0;
     if (rc != 0) {
@@ -258,8 +288,8 @@ static void handleCommand(const char *line) {
     return;
   }
 
-  if (strstr(line, "\"fw_abort\"") != nullptr) {
-    if (gHandlers->onFwAbort) gHandlers->onFwAbort();
+  if (!strcmp(cmd, "fw_abort")) {
+    if (gFw.active && gHandlers->onFwAbort) gHandlers->onFwAbort();
     ble_fw_abort(&gFw);
     bleOtaNotify("{\"ok\":true,\"action\":\"fw_abort\"}");
     return;
@@ -276,87 +306,100 @@ static void handleCommand(const char *line) {
 /* ---------------- BLE GATT 回调 ---------------- */
 
 class BleOtaServerCb : public BLEServerCallbacks {
-  void onConnect(BLEServer *pServer) {
+  void onConnect(BLEServer *server, esp_ble_gatts_cb_param_t *param) override {
+    // BOOT 请求 7.5~15 ms 的连接间隔。中心设备可以保留原参数。
+    if (gHandlers->onFwWrite) server->updateConnParams(param->connect.remote_bda, 6, 12, 0, 500);
+    gMtu = 23;
     gConnected = true;
-    gAuthed = false;
-    ble_line_init(&gRxLine);
-    ble_fw_abort(&gFw);
-    gTxLen = gTxOff = 0;
-    /* 请求较大 MTU（由客户端发起，这里记录协商结果） */
-    Serial.printf("[BLE] connected, mtu=%u\n", (unsigned)BLEDevice::getMTU());
-    if (gHandlers && gHandlers->onConnect) gHandlers->onConnect(true);
+    ++gGeneration;
   }
-  void onDisconnect(BLEServer *pServer) {
+  void onMtuChanged(BLEServer *, esp_ble_gatts_cb_param_t *param) override {
+    gMtu = param->mtu.mtu;
+  }
+  void onDisconnect(BLEServer *) override {
     gConnected = false;
-    gAuthed = false;
-    ble_fw_abort(&gFw);
-    gTxLen = gTxOff = 0;
-    if (gHandlers && gHandlers->onFwAbort) gHandlers->onFwAbort();
-    if (gHandlers && gHandlers->onConnect) gHandlers->onConnect(false);
+    ++gGeneration;
     BLEDevice::startAdvertising();
-    Serial.println("[BLE] disconnected, advertising restarted");
   }
 };
 
 class BleOtaRxCb : public BLECharacteristicCallbacks {
-  void onWrite(BLECharacteristic *pCharacteristic) {
-    String v = pCharacteristic->getValue();
-    if (v.length() == 0) return;
-    char line[BLE_PROTO_MAX_LINE];
-    if (ble_line_feed(&gRxLine, (const uint8_t *)v.c_str(), v.length(),
-                      line, sizeof(line))) {
-      if (gRxLine.overflow) {
-        replyError("rx", "line too long");
-      } else {
-        handleCommand(line);
-      }
-    }
+  bool firmware;
+public:
+  explicit BleOtaRxCb(bool fw) : firmware(fw) {}
+  void onWrite(BLECharacteristic *c) override {
+    RxFrame f;
+    if (!c->getLength() || c->getLength() > sizeof(f.bytes)) return;
+    f.generation = gGeneration.load();
+    f.firmware = firmware;
+    f.len = c->getLength();
+    memcpy(f.bytes, c->getData(), f.len);
+    // 队列满时由 fw_sync 确认缺口，客户端从最后成功写入的位置重发。
+    xQueueSend(gRxQueue, &f, 0);
   }
 };
 
-class BleOtaFwCb : public BLECharacteristicCallbacks {
-  void onWrite(BLECharacteristic *pCharacteristic) {
-    String v = pCharacteristic->getValue();
-    if (v.length() == 0) return;
-    if (!gAuthed) { replyError("auth", "send auth first"); return; }
-    if (!gFw.active) { replyError("fw", "send fw_begin first"); return; }
-    if (!gHandlers || !gHandlers->onFwWrite) { replyError("fw", "no flash"); return; }
-    char err[128] = {0};
-    int rc = gHandlers->onFwWrite((const uint8_t *)v.c_str(), v.length(), err, sizeof(err));
-    if (rc != 0) {
-      replyError("fw_write", err[0] ? err : "failed");
-      gHandlers->onFwAbort();
-      ble_fw_abort(&gFw);
-      return;
-    }
-    if (ble_fw_feed(&gFw, (const uint8_t *)v.c_str(), v.length()) != 0) {
-      replyError("fw_write", "size overflow");
-      gHandlers->onFwAbort();
-      ble_fw_abort(&gFw);
-      return;
-    }
-    if ((gFw.packets % BLE_PROGRESS_EVERY) == 0 ||
-        gFw.received == gFw.expected_size) {
-      char resp[160];
-      snprintf(resp, sizeof(resp),
-               "{\"evt\":\"fw_progress\",\"written\":%u,\"total\":%u,\"crc\":%u}",
-               (unsigned)gFw.received, (unsigned)gFw.expected_size,
-               (unsigned)gFw.crc);
-      /* 进度通知可能撞上正在发送的响应，允许丢弃 */
-      bleOtaNotify(resp);
+static void abortTransfer() {
+  if (gFw.active && gHandlers->onFwAbort) gHandlers->onFwAbort();
+  ble_fw_abort(&gFw);
+}
+
+static void handleFirmware(const RxFrame &f) {
+  if (!gAuthed || !gFw.active || !gHandlers->onFwWrite || f.len <= 4) return;
+  uint32_t offset;
+  memcpy(&offset, f.bytes, sizeof(offset)); // ESP32-S3 和协议均为小端
+  if (offset != gFw.received) return;       // 重复包或缺口之后的包都不能追加到 Flash
+  const size_t n = f.len - sizeof(offset);
+  char err[128] = {0};
+  if (n > gFw.expected_size - gFw.received ||
+      gHandlers->onFwWrite(f.bytes + 4, n, err, sizeof(err)) != 0 ||
+      ble_fw_feed(&gFw, f.bytes + 4, n) != 0) {
+    abortTransfer();
+    replyError("fw_write", err[0] ? err : "size overflow");
+  }
+}
+
+void bleOtaPoll() {
+  static uint32_t generation = 0;
+  if (!gRxQueue) return;
+  const uint32_t current = gGeneration.load();
+  if (generation != current) {
+    generation = current;
+    gAuthed = false;
+    gTxLen = gTxOff = 0;
+    ble_line_init(&gRxLine);
+    abortTransfer();
+    if (gHandlers->onConnect) gHandlers->onConnect(gConnected.load());
+  }
+  if (gFw.active && millis() - gLastActivity > 30000) abortTransfer();
+  if (gTxOff < gTxLen) { sendNext(); return; }
+  RxFrame f;
+  if (xQueueReceive(gRxQueue, &f, 0) != pdTRUE || !gConnected ||
+      f.generation != generation || generation != gGeneration.load()) return;
+  gLastActivity = millis();
+  if (f.firmware) {
+    handleFirmware(f);
+  } else {
+    char line[BLE_PROTO_MAX_LINE];
+    if (ble_line_feed(&gRxLine, f.bytes, f.len, line, sizeof(line))) {
+      handleCommand(line);
     }
   }
-};
+  if (generation == gGeneration.load()) sendNext();
+}
 
 /* ---------------- 启动 ---------------- */
 
 void bleOtaStart(const BleOtaHandlers *handlers, const char *deviceName) {
+  gRxQueue = xQueueCreate(handlers->onFwWrite ? WINDOW + 4 : 4, sizeof(RxFrame));
+  if (!gRxQueue) { Serial.println("[BLE] RX queue allocation failed"); return; }
   gHandlers = handlers;
   ble_line_init(&gRxLine);
   ble_fw_abort(&gFw);
   gTxLen = gTxOff = 0;
 
   BLEDevice::init(deviceName ? deviceName : "ZHX_TEC");
+  BLEDevice::setMTU(517);
   gServer = BLEDevice::createServer();
   gServer->setCallbacks(new BleOtaServerCb());
 
@@ -365,7 +408,7 @@ void bleOtaStart(const BleOtaHandlers *handlers, const char *deviceName) {
   BLECharacteristic *pRx = pService->createCharacteristic(
     BLE_NUS_RX_UUID,
     BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
-  pRx->setCallbacks(new BleOtaRxCb());
+  pRx->setCallbacks(new BleOtaRxCb(false));
 
   gTxChar = pService->createCharacteristic(
     BLE_NUS_TX_UUID, BLECharacteristic::PROPERTY_NOTIFY);
@@ -373,7 +416,7 @@ void bleOtaStart(const BleOtaHandlers *handlers, const char *deviceName) {
 
   BLECharacteristic *pFw = pService->createCharacteristic(
     BLE_NUS_FW_UUID, BLECharacteristic::PROPERTY_WRITE_NR);
-  pFw->setCallbacks(new BleOtaFwCb());
+  pFw->setCallbacks(new BleOtaRxCb(true));
 
   pService->start();
   BLEAdvertising *pAdv = BLEDevice::getAdvertising();
@@ -388,4 +431,4 @@ void bleOtaStart(const BleOtaHandlers *handlers, const char *deviceName) {
 }
 
 bool bleOtaConnected() { return gConnected; }
-uint16_t bleOtaMtu() { return BLEDevice::getMTU(); }
+uint16_t bleOtaMtu() { return gMtu.load(); }
