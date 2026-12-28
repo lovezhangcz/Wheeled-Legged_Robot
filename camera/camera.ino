@@ -2,6 +2,8 @@
 #include "esp_camera.h"
 #include "ota_common.h"
 #include "ble_ota.h"
+#include "preview.h"
+#include <sys/socket.h>
 
 #ifndef OTA_CAMERA
 #error "Build this sketch with tools/build_ota.py camera_app"
@@ -15,6 +17,14 @@ static bool saved;
 static uint32_t lastConnect;
 static uint32_t enterAt;
 static char imageSha[65];
+static int frameWidth;
+static int jpegQuality;
+static NetworkClient viewer;
+static camera_fb_t *pending;
+static size_t sent;
+static uint32_t lastWrite;
+static char part[96];
+static size_t partSize;
 
 static bool startCamera() {
   camera_config_t c = {};
@@ -41,7 +51,8 @@ static bool startCamera() {
   c.frame_size = psramFound() ? FRAMESIZE_SVGA : FRAMESIZE_QVGA;
   c.jpeg_quality = psramFound() ? 12 : 14;
   c.fb_location = psramFound() ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM;
-  c.fb_count = 1;
+  c.fb_count = psramFound() ? 2 : 1;
+  c.grab_mode = psramFound() ? CAMERA_GRAB_LATEST : CAMERA_GRAB_WHEN_EMPTY;
   esp_err_t err = esp_camera_init(&c);
   if (err != ESP_OK) {
     Serial.printf("[CAM] init failed: %s\n", esp_err_to_name(err));
@@ -49,6 +60,8 @@ static bool startCamera() {
   }
   sensor_t *sensor = esp_camera_sensor_get();
   sensor->set_vflip(sensor, 1);
+  frameWidth = psramFound() ? 800 : 320;
+  jpegQuality = c.jpeg_quality;
   Serial.printf("[CAM] sensor=%04x PSRAM=%u\n", sensor->id.PID, ESP.getPsramSize());
   return true;
 }
@@ -63,6 +76,8 @@ static String statusJson() {
   json += "\"ip\":\"" + WiFi.localIP().toString() + "\",";
   json += "\"mdns\":\"" + String(network.mdnsName) + ".local\",";
   json += "\"camera_ready\":" + String(cameraReady ? "true" : "false") + ",";
+  json += "\"width\":" + String(frameWidth) + ",\"quality\":" + String(jpegQuality) + ",";
+  json += "\"streaming\":" + String(viewer.fd() >= 0 ? "true" : "false") + ",";
   json += "\"psram\":" + String(ESP.getPsramSize()) + ",";
   json += "\"heap\":" + String(ESP.getFreeHeap()) + ",";
   json += "\"uptime_ms\":" + String(millis()) + "}";
@@ -88,9 +103,97 @@ static const BleOtaHandlers handlers = {
   "app", cameraCommand, nullptr, nullptr, nullptr, nullptr, nullptr
 };
 
+static void stopStream() {
+  viewer.stop();
+  if (pending) esp_camera_fb_return(pending);
+  pending = nullptr;
+}
+
+// 切到小图时，驱动可能把缓冲区内上一张大图的 EOI 当成结束位置。
+// 跳过有长度的 JPEG 头段，只发送本帧扫描数据到第一个 EOI，避免夹带旧画面。
+static size_t jpegLength(const uint8_t *buf, size_t len) {
+  if (len < 4 || buf[0] != 0xff || buf[1] != 0xd8) return 0;
+  size_t pos = 2;
+  while (pos + 4 <= len && buf[pos] == 0xff) {
+    uint8_t marker = buf[pos + 1];
+    size_t segment = (buf[pos + 2] << 8) | buf[pos + 3];
+    if (segment < 2 || segment > len - pos - 2) return 0;
+    pos += 2 + segment;
+    if (marker != 0xda) continue;
+    for (; pos + 1 < len; ++pos) {
+      if (buf[pos] == 0xff && buf[pos + 1] == 0xd9) return pos + 2;
+    }
+    break;
+  }
+  return 0;
+}
+
+static camera_fb_t *getJpeg() {
+  camera_fb_t *frame = esp_camera_fb_get();
+  if (!frame) return nullptr;
+  frame->len = jpegLength(frame->buf, frame->len);
+  if (frame->len) return frame;
+  esp_camera_fb_return(frame);
+  return nullptr;
+}
+
+// 仅在主循环切换传感器，丢掉切换前已经排队或正在采集的帧。
+static bool prepareCamera() {
+  if (!otaCheckAuth(server, network)) return false;
+  if (!cameraReady || enterAt) {
+    server.send(503, "text/plain", "Camera unavailable");
+    return false;
+  }
+  String width = server.hasArg("width") ? server.arg("width") : String(frameWidth);
+  framesize_t size;
+  if (width == "160") size = FRAMESIZE_QQVGA;
+  else if (width == "320") size = FRAMESIZE_QVGA;
+  else if (width == "640" && psramFound()) size = FRAMESIZE_VGA;
+  else if (width == "800" && psramFound()) size = FRAMESIZE_SVGA;
+  else {
+    server.send(400, "text/plain", "Unsupported width");
+    return false;
+  }
+  int quality = jpegQuality;
+  if (server.hasArg("quality")) {
+    String q = server.arg("quality");
+    if (q != "12" && q != "22" && q != "34") {
+      server.send(400, "text/plain", "Unsupported quality");
+      return false;
+    }
+    quality = q.toInt();
+  }
+  if (viewer.fd() >= 0) {
+    if (viewer.connected()) {
+      server.send(409, "text/plain", "Stream in use");
+      return false;
+    }
+    stopStream();
+  }
+  int pixels = width.toInt();
+  if (pixels == frameWidth && quality == jpegQuality) return true;
+  sensor_t *sensor = esp_camera_sensor_get();
+  if (pixels != frameWidth && sensor->set_framesize(sensor, size) != 0) {
+    server.send(503, "text/plain", "Cannot change resolution");
+    return false;
+  }
+  frameWidth = pixels;
+  if (sensor->set_quality(sensor, quality) != 0) {
+    server.send(503, "text/plain", "Cannot change quality");
+    return false;
+  }
+  jpegQuality = quality;
+  for (int i = 0; i < 2; ++i) {
+    camera_fb_t *old = esp_camera_fb_get();
+    if (!old) break;
+    esp_camera_fb_return(old);
+  }
+  return true;
+}
+
 static void capture() {
-  if (!otaCheckAuth(server, network)) return;
-  camera_fb_t *frame = cameraReady && !enterAt ? esp_camera_fb_get() : nullptr;
+  if (!prepareCamera()) return;
+  camera_fb_t *frame = getJpeg();
   if (!frame) {
     server.send(503, "text/plain", "Camera unavailable");
     return;
@@ -102,28 +205,64 @@ static void capture() {
   esp_camera_fb_return(frame);
 }
 
+static void startStream() {
+  if (!prepareCamera()) return;
+  // WebServer 释放本次请求后保留同一个 socket，8081 仍可处理状态和升级。
+  viewer = server.client();
+  viewer.setNoDelay(true);
+  static const char headers[] =
+    "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=wheelcam\r\n"
+    "Cache-Control: no-store\r\nConnection: close\r\n\r\n";
+  if (viewer.print(headers) != sizeof(headers) - 1) stopStream();
+  lastWrite = millis();
+}
+
+// 每轮只做一次非阻塞发送，慢客户端不会占住 HTTP、BLE 或 OTA。
+static void pumpStream() {
+  if (viewer.fd() < 0) return;
+  if (!viewer.connected() || millis() - lastWrite > 4000) {
+    stopStream();
+    return;
+  }
+  if (!pending) {
+    pending = getJpeg();
+    if (!pending) { stopStream(); return; }
+    partSize = snprintf(part, sizeof(part),
+      "\r\n--wheelcam\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n",
+      (unsigned)pending->len);
+    sent = 0;
+  }
+  // 帧头和 JPEG 一起提交给 TCP，避免为每帧额外发送一个很小的包。
+  size_t offset = sent > partSize ? sent - partSize : 0;
+  iovec vec[2];
+  msghdr msg = {};
+  msg.msg_iov = vec;
+  if (sent < partSize) vec[msg.msg_iovlen++] = {part + sent, partSize - sent};
+  vec[msg.msg_iovlen++] = {pending->buf + offset, pending->len - offset};
+  int n = sendmsg(viewer.fd(), &msg, MSG_DONTWAIT);
+  if (n <= 0) {
+    if (!n || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) stopStream();
+    return;
+  }
+  lastWrite = millis();
+  sent += n;
+  if (sent == partSize + pending->len) {
+    esp_camera_fb_return(pending);
+    pending = nullptr;
+  }
+}
+
 static void setupWeb() {
   server.on("/api/status", HTTP_GET, []() { server.send(200, "application/json", statusJson()); });
   server.on("/api/ota/enter", HTTP_POST, []() {
     if (otaCheckAuth(server, network)) server.send(200, "application/json", requestBoot());
   });
   server.on("/capture.jpg", HTTP_GET, capture);
+  server.on("/stream.mjpg", HTTP_GET, startStream);
   server.on("/", HTTP_GET, []() {
     if (!otaCheckAuth(server, network)) return;
-    server.send(200, "text/html; charset=utf-8", R"HTML(<!doctype html>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>WheelCam</title><style>body{background:#121923;color:#ecf4fa;font:16px system-ui;max-width:800px;margin:5vh auto;padding:16px}img{width:100%;display:block;margin:20px 0}button{padding:10px 15px}</style>
-<h2>WheelCam · ESP32-CAM</h2><img id="frame" alt="摄像头暂不可用">
-<button onclick="location.reload()">重新预览</button>
-<button onclick="upgrade()">进入 BOOT 升级</button>
-<script>
-let live=true;const pic=document.getElementById('frame');
-function refresh(){if(live)pic.src='/capture.jpg?t='+Date.now()}
-pic.onload=()=>setTimeout(refresh,200);refresh();
-async function upgrade(){if(!confirm('停止预览并进入摄像头升级页面？'))return;
-live=false;const r=await fetch('/api/ota/enter',{method:'POST'});
-if(r.ok)setTimeout(()=>location.reload(),8000);else alert('进入 BOOT 失败')}
-</script>)HTML");
+    server.sendHeader("Cache-Control", "no-store");
+    server.send_P(200, "text/html; charset=utf-8", previewPage);
   });
 }
 
@@ -142,6 +281,7 @@ void setup() {
     WiFi.persistent(false);
     WiFi.setHostname(network.mdnsName);
     WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
     if (network.useStaticIP) WiFi.config(network.localIP, network.gateway, network.subnet, network.dns);
     WiFi.begin(network.ssid, network.password);
     lastConnect = millis();
@@ -153,6 +293,7 @@ void setup() {
 void loop() {
   bleOtaPoll();
   if (enterAt) {
+    if (viewer.fd() >= 0) stopStream();
     if ((int32_t)(millis() - enterAt) >= 0) {
       if (!otaEnterFactory()) Serial.println("[CAM] Cannot select BOOT");
       esp_restart();
@@ -164,11 +305,15 @@ void loop() {
       if (MDNS.begin(network.mdnsName)) MDNS.addService("http", "tcp", OTA_HTTP_PORT);
       Serial.printf("[CAM] http://%s:%d/\n", WiFi.localIP().toString().c_str(), OTA_HTTP_PORT);
     } else if (!connected && online) {
+      stopStream();
       MDNS.end();
       server.stop();
     }
     online = connected;
-    if (online) server.handleClient();
+    if (online) {
+      server.handleClient();
+      if (!enterAt) pumpStream();
+    }
     else if (millis() - lastConnect >= 30000) {
       lastConnect = millis();
       WiFi.reconnect();
