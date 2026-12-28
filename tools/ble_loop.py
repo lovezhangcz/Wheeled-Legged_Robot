@@ -33,9 +33,9 @@ import zlib
 from contextlib import asynccontextmanager, suppress
 
 if __package__:
-    from .ota_image import read_image, verify_app
+    from .ota_image import NAMES, OFFSETS, check_board, endpoint, read_image, verify_app
 else:
-    from ota_image import read_image, verify_app
+    from ota_image import NAMES, OFFSETS, check_board, endpoint, read_image, verify_app
 
 try:
     from bleak import BleakClient, BleakScanner
@@ -49,7 +49,7 @@ RX_UUID      = "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"
 TX_UUID      = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"
 FW_UUID      = "6E400004-B5A3-F393-E0A9-E50E24DCCA9E"
 
-DEFAULT_NAME = "ZHX_TEC"
+DEFAULT_NAME = NAMES["robot"]
 DEFAULT_PASS = os.environ.get("ROBOT_PASS", "12345678")
 
 
@@ -197,14 +197,18 @@ async def find_device(name=DEFAULT_NAME, timeout=20.0, address=None):
     return None
 
 
+def selected_board(args):
+    return getattr(args, "board", "robot")
+
+
 async def cmd_scan(args):
     print("扫描 BLE 设备（名称 %s）..." % args.name, flush=True)
     devices = await BleakScanner.discover(timeout=args.timeout)
-    found = [d for d in devices if d.name and (args.name in d.name or "ZHX" in d.name)]
+    found = [d for d in devices if d.name == args.name]
     for d in found:
-        print("  %s  %s  %s" % (d.name, d.address, getattr(d, "details", {})))
+        print("  %s  %s" % (d.name, d.address))
     if not found:
-        print("未发现目标设备；确认机器人已上电、BLE 广播开启")
+        print("未发现目标设备，请确认供电和 BLE 广播")
 
 
 @asynccontextmanager
@@ -221,10 +225,12 @@ async def connection(args, role=None):
         try:
             await asyncio.wait_for(bot.connect(), 15)
             ping = await bot.cmd({"cmd": "ping"})
+            check_board(ping, selected_board(args))
             if role and ping.get("role") != role:
                 raise ConnectionError(f"仍处于 {ping.get('role')} 模式")
             await bot.auth()
             status = await bot.cmd({"cmd": "status"})
+            check_board(status, selected_board(args))
             if status.get("role") != ping.get("role") or status.get("role") not in ("app", "boot"):
                 raise RuntimeError(f"设备角色异常 {status}")
         except (BleakError, OSError, asyncio.TimeoutError) as exc:
@@ -252,7 +258,7 @@ async def cmd_probe(args):
 
 def update_target(status, source):
     target = status.get("target")
-    offsets = {"ota_0": 0x210000, "ota_1": 0x430000}
+    offsets = OFFSETS.get(status.get("board", "robot"), {})
     if (status.get("proto") != 2 or status.get("running") != "factory"
             or target not in offsets or status.get("offset") != offsets[target]
             or target == source or target == status.get("last_app")):
@@ -277,7 +283,7 @@ async def push_image(bot, status, image, source):
 async def boot_connection(args, previous=None, image=None):
     async with connection(args) as (bot, status):
         if previous:
-            verify_app(status, previous, image)
+            verify_app(status, previous, image, selected_board(args))
         if status["role"] == "boot":
             yield bot, status, None
             return
@@ -336,7 +342,7 @@ async def cmd_wifi(args):
     else:
         password = "" if args.open_network else getpass.getpass("2.4 GHz Wi-Fi 密码: ")
         net = await provision(args, args.ssid, password)
-    print(f"BOOT 已连接并保存网络  http://{net['ip']}/")
+    print(f"BOOT 已连接并保存网络  http://{endpoint(net['ip'], selected_board(args))}/")
     return 0
 
 
@@ -345,13 +351,18 @@ def lan_upload(net, args, image, target):
         from .robot_loop import upload_boot
     else:
         from robot_loop import upload_boot
-    return upload_boot(net["ip"], args.user, args.password, image, target, net["boot_id"])
+    board = selected_board(args)
+    check_board(net, board)
+    return upload_boot(endpoint(net["ip"], board), args.user, args.password,
+                       image, target, net["boot_id"], board)
 
 
 async def cmd_flash(args):
-    image = read_image(args.firmware)
+    board = selected_board(args)
+    image = read_image(args.firmware, board)
     previous = None
     for i in range(args.repeat):
+        net = None
         async with boot_connection(args, previous, image) as (bot, status, source):
             print(f"[{i+1}/{args.repeat}] {args.address} 当前 {source or 'factory'}", flush=True)
             if getattr(args, "transport", "ble") == "wifi":
@@ -359,16 +370,19 @@ async def cmd_flash(args):
                 if status.get("lan_ota") != 1:
                     raise RuntimeError("请先更新支持局域网升级的 BOOT")
                 net = await wait_wifi(bot)
-                print(f"Wi-Fi {net['ip']} -> {target}  {len(image)} 字节", flush=True)
-                started = time.monotonic()
-                await asyncio.to_thread(lan_upload, net, args, image, target)
-                print(f"局域网写入完成，用时 {time.monotonic()-started:.1f}s", flush=True)
             else:
                 target = await push_image(bot, status, image, source)
+        # 先释放 BLE 连接，减少与 ESP32 2.4 GHz Wi-Fi 的射频竞争。
+        if net is not None:
+            print(f"Wi-Fi {endpoint(net['ip'], board)} -> {target}  {len(image)} 字节", flush=True)
+            started = time.monotonic()
+            result = await asyncio.to_thread(lan_upload, net, args, image, target)
+            if not result.get("unconfirmed"):
+                print(f"局域网写入完成，用时 {time.monotonic()-started:.1f}s", flush=True)
         print("等待重启并校验 APP...", flush=True)
         await asyncio.sleep(2.5)
         async with connection(args, "app") as (_, status):
-            verify_app(status, target, image)
+            verify_app(status, target, image, board)
             previous = target
             print("验证成功", json.dumps(status, ensure_ascii=False), flush=True)
     return 0
@@ -491,7 +505,8 @@ async def main_async(args):
 
 def main():
     p = argparse.ArgumentParser(description="轮腿机器人 BLE 升级闭环")
-    p.add_argument("--name", default=DEFAULT_NAME, help="BLE 设备名（默认 ZHX_TEC）")
+    p.add_argument("--board", choices=NAMES, default="robot")
+    p.add_argument("--name", help="覆盖目标默认 BLE 名称")
     p.add_argument("--address", help="指定 BLE 地址，重启后锁定同一设备")
     p.add_argument("--pass", dest="password", default=DEFAULT_PASS, help="OTA 密码")
     sub = p.add_subparsers(dest="action", required=True)
@@ -522,6 +537,9 @@ def main():
     u.add_argument("--persist", action="store_true")
 
     args = p.parse_args()
+    args.name = args.name or NAMES[args.board]
+    if args.board == "camera" and args.action not in ("probe", "scan", "wifi", "flash"):
+        p.error("摄像头不支持主板运动控制命令")
     if args.action == "wifi" and args.ssid is None and args.open_network:
         p.error("--open-network 需要指定 --ssid")
     if args.action == "flash" and args.repeat < 1:

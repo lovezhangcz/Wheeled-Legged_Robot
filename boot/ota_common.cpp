@@ -18,7 +18,7 @@ RobotNetConfig::RobotNetConfig() {
   strlcpy(otaPassword, OTA_DEFAULT_OTA_PASS, sizeof(otaPassword));
   strlcpy(mdnsName, OTA_DEFAULT_MDNS, sizeof(mdnsName));
   useStaticIP = false;
-  localIP = IPAddress(192, 168, 1, 200);
+  localIP = IPAddress(192, 168, 1, OTA_DEFAULT_HOST);
   gateway = IPAddress(192, 168, 1, 1);
   subnet  = IPAddress(255, 255, 255, 0);
   dns     = IPAddress(192, 168, 1, 1);
@@ -96,8 +96,8 @@ bool otaNetConnect(const RobotNetConfig &cfg, uint32_t timeoutMs,
 
   if (WiFi.status() == WL_CONNECTED) {
     if (cfg.mdnsName[0] != '\0' && MDNS.begin(cfg.mdnsName)) {
-      MDNS.addService("http", "tcp", 80);
-      Serial.printf("[OTA] mDNS: http://%s.local/\n", cfg.mdnsName);
+      MDNS.addService("http", "tcp", OTA_HTTP_PORT);
+      Serial.printf("[OTA] mDNS: http://%s.local" OTA_HTTP_SUFFIX "/\n", cfg.mdnsName);
     }
     Serial.printf("[OTA] Connected! IP: %s  MAC: %s\n",
                   WiFi.localIP().toString().c_str(), WiFi.macAddress().c_str());
@@ -176,4 +176,16 @@ void otaPrintStatus(const char *role) {
                 WiFi.localIP().toString().c_str(), WiFi.softAPIP().toString().c_str());
   Serial.printf("[OTA] prev_slot: %s\n", otaPrevSlot().c_str());
   Serial.println("==========================================");
+}
+
+bool otaEnterFactory() {
+  // 切换到 factory 会清空 otadata，在这之前可靠保存来源，供下一次 A/B 选槽。
+  String current = otaCurrentPartition();
+  Preferences prefs;
+  bool saved = (current == "ota_0" || current == "ota_1") && prefs.begin(OTA_NVS_NAMESPACE, false);
+  if (saved) {
+    saved = prefs.putString("last_app", current) == current.length();
+    prefs.end();
+  }
+  return saved && otaSetBootPartition("factory");
 }

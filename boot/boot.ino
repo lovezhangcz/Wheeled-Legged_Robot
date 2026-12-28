@@ -1,7 +1,7 @@
 /* =============================================================================
  * 桌面双轮足机器人 —— BOOT 常驻局域网 OTA 升级器
  * -----------------------------------------------------------------------------
- * 分区表：partitions.csv（factory = 本工程，ota_0 / ota_1 = APP 双槽，各 2176KB）
+ * 主板及摄像头使用各自分区表（factory = 本工程，ota_0 / ota_1 = APP 双槽）
  * 首次烧录：USB-C 烧本工程到 factory (0x10000)，同时烧入自定义分区表。
  * 工作流程：
  *   1) 上电运行 boot，连接共同局域网（优先静态 IP，便于 boot/app 用同一地址）；
@@ -20,11 +20,16 @@
 #error "This board needs DIO 80 MHz (FlashMode=dio) for reliable OTA flash reads"
 #endif
 
+#ifdef OTA_CAMERA
+#define BOOT_TITLE     "ESP32-CAM"
+#else
+#define BOOT_TITLE     "轮腿机器人"
 #define BOOT_AP_SSID   "ZHX_Robot_Boot"
-#define BOOT_AP_PASS   OTA_DEFAULT_AP_PASS
 #define BOOT_LED_PIN   48    // DevKitC-1 板载 RGB 电源指示，仅作心跳
 
-WebServer server(80);
+#endif
+#define BOOT_AP_PASS   OTA_DEFAULT_AP_PASS
+WebServer server(OTA_HTTP_PORT);
 RobotNetConfig netCfg;
 bool hasNetCfg = false;
 bool wifiConnected = false;
@@ -37,9 +42,6 @@ static const char *wifiResult = "idle";
 static char bootId[17];
 
 // 升级状态
-static esp_ota_handle_t otaHandle = 0;
-static const esp_partition_t *updateTarget = nullptr;
-static bool uploadAuthorized = false;
 static bool uploadStarted = false;
 static bool updateDone = false;
 static bool rebootPending = false;
@@ -51,7 +53,7 @@ static uint32_t writtenBytes = 0;
 static const String htmlHead =
   "<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'>"
   "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-  "<title>轮腿机器人 BOOT / OTA</title>"
+  "<title>" BOOT_TITLE " BOOT / OTA</title>"
   "<style>body{font-family:system-ui,sans-serif;max-width:720px;margin:24px auto;"
   "padding:0 16px;color:#222;line-height:1.6}"
   "h1,h2{color:#0b5cad}section{border:1px solid #d8e1ea;border-radius:8px;"
@@ -87,18 +89,18 @@ static void handleRoot() {
   if (!otaCheckAuth(server, netCfg)) return;
 
   String page = htmlHead;
-  page += "<h1>轮腿机器人 · BOOT 局域网升级</h1>";
+  page += "<h1>" BOOT_TITLE " · BOOT 局域网升级</h1>";
   page += "<section><h2>当前状态</h2>";
   page += "<p>构建信息：<code>" + otaBuildInfo("BOOT") + "</code></p>";
   page += "<p>WiFi：" + String(wifiConnected ? "<span class='ok'>已连接局域网</span>" :
                                              "<span class='bad'>AP 配网模式</span>") +
           "　IP：<code>" + (wifiConnected ? WiFi.localIP().toString() : WiFi.softAPIP().toString()) +
-          "</code>　mDNS：<code>http://" + String(netCfg.mdnsName) + ".local/</code></p>";
+          "</code>　mDNS：<code>http://" + String(netCfg.mdnsName) + ".local" OTA_HTTP_SUFFIX "/</code></p>";
   page += "<p>当前分区：<code>" + otaCurrentPartition() +
           "</code>　下次启动：<code>" + otaBootPartition() +
           "</code>　上一可用槽位：<code>" + (otaPrevSlot().length() ? otaPrevSlot() : "(无)") +
           "</code></p>";
-  page += "<p><small>升级期间机器人电机无输出；进入 boot 瞬间会失去平衡，请放平或支起机器人。</small></p>";
+  page += "<p><small>请确认目标为 " BOOT_TITLE "。升级主板时会失去平衡，请放平或支起机器人。</small></p>";
   page += "</section>";
 
   // 固件上传
@@ -113,7 +115,7 @@ static void handleRoot() {
 
   // 配网
   page += "<section><h2>局域网 / OTA 配网</h2>";
-  page += "<p><small>ESP32-S3 仅支持 2.4GHz；建议使用静态 IP，使 boot 与 app 保持同一地址。</small></p>";
+  page += "<p><small>仅支持 2.4 GHz，请为摄像头和主板分配不同的 IP。</small></p>";
   page += "<form method='POST' action='/wifi'>";
   page += "<label>路由器 SSID (2.4G)</label><input type='text' name='ssid' value='" + htmlAttribute(netCfg.ssid) + "'>";
   page += "<label>路由器密码</label><input type='password' name='pass' autocomplete='new-password' placeholder='留空保持不变'>";
@@ -162,16 +164,15 @@ static void handleWifiSave() {
   hasNetCfg = netCfg.ssid[0] != 0;
   Serial.println("[OTA] Network config saved, rebooting...");
   server.send(200, "text/html; charset=utf-8",
-              htmlHead + "<h1>配置已保存</h1><p>机器人即将重启并连接路由器。</p>"
+              htmlHead + "<h1>配置已保存</h1><p>设备即将重启并连接路由器。</p>"
               "<p>新地址：<code>http://" + String(netCfg.useStaticIP ? netCfg.localIP.toString() : "DHCP") +
-              "/</code> 或 <code>http://" + String(netCfg.mdnsName) + ".local/</code></p></body></html>");
+              OTA_HTTP_SUFFIX "/</code> 或 <code>http://" + String(netCfg.mdnsName) + ".local" OTA_HTTP_SUFFIX "/</code></p></body></html>");
   scheduleReboot(1500);
 }
 
 /* 固件上传回调：Arduino-ESP32 WebServer 通过 upload.status 区分 START/WRITE/END */
 static void handleUpload(HTTPUpload &upload) {
   if (upload.status == UPLOAD_FILE_START) {
-    uploadAuthorized = false;
     uploadStarted = false;
     updateDone = false;
     updateResult = "";
@@ -185,75 +186,39 @@ static void handleUpload(HTTPUpload &upload) {
       updateResult = "<span class='bad'>仅接受 .bin 固件文件</span>";
       return;
     }
-    // 自动选择另一个 OTA app 分区（A/B 轮换）
-    updateTarget = bootUpdateTarget();
-    if (updateTarget == nullptr) {
-      updateResult = "<span class='bad'>找不到可用的 OTA 分区，请检查分区表</span>";
+    const auto *target = bootUpdateTarget();
+    char err[128] = {};
+    if (!target || tryingWifi || rebootPending || !bootFlashBegin(OTA_SIZE_UNKNOWN, err, sizeof(err))) {
+      updateResult = String("无法开始升级 ") + err;
       return;
     }
-    if (upload.totalSize > 0 && upload.totalSize > updateTarget->size) {
-      updateResult = "<span class='bad'>固件过大（" + String(upload.totalSize) +
-                     " > 分区 " + String(updateTarget->size) + " 字节）</span>";
-      return;
-    }
-    // 记录升级前的启动槽位，便于回滚
-    String before = bootLastApp();
-    if (before == "ota_0" || before == "ota_1") otaSetPrevSlot(before);
-
-    esp_err_t err = esp_ota_begin(updateTarget, OTA_SIZE_UNKNOWN, &otaHandle);
-    if (err != ESP_OK) {
-      updateResult = "<span class='bad'>esp_ota_begin 失败: " + String(esp_err_to_name(err)) + "</span>";
-      return;
-    }
-    targetLabel = String(updateTarget->label);
-    uploadAuthorized = true;
+    targetLabel = target->label;
     uploadStarted = true;
-    Serial.printf("[OTA] Upload start: %s -> %s (%u bytes)\n",
-                  upload.filename.c_str(), targetLabel.c_str(), (unsigned)upload.totalSize);
     return;
   }
-
+  if (!uploadStarted) return;
+  char err[128] = {};
   if (upload.status == UPLOAD_FILE_WRITE) {
-    if (!uploadAuthorized || !uploadStarted) return;
-    esp_err_t err = esp_ota_write(otaHandle, upload.buf, upload.currentSize);
-    if (err != ESP_OK) {
-      esp_ota_abort(otaHandle);
-      uploadAuthorized = false;
+    if (!upload.currentSize) return;
+    if (!bootFlashWrite(upload.buf, upload.currentSize, err, sizeof(err))) {
+      bootFlashAbort();
       uploadStarted = false;
-      updateResult = "<span class='bad'>写入失败: " + String(esp_err_to_name(err)) + "</span>";
+      updateResult = String("写入失败 ") + err;
       return;
     }
     writtenBytes += upload.currentSize;
-    return;
-  }
-
-  if (upload.status == UPLOAD_FILE_ABORTED && uploadStarted) {
-    esp_ota_abort(otaHandle);
-    uploadStarted = uploadAuthorized = false;
-    return;
-  }
-  if (upload.status == UPLOAD_FILE_END) {
-    if (!uploadAuthorized || !uploadStarted) return;
-    esp_err_t err = esp_ota_end(otaHandle);
-    uploadAuthorized = false;
+  } else if (upload.status == UPLOAD_FILE_ABORTED) {
+    bootFlashAbort();
     uploadStarted = false;
-    if (err != ESP_OK) {
-      updateResult = "<span class='bad'>校验失败: " + String(esp_err_to_name(err)) + "</span>";
+  } else if (upload.status == UPLOAD_FILE_END) {
+    uploadStarted = false;
+    updateDone = bootFlashEnd(err, sizeof(err));
+    if (!updateDone) {
+      updateResult = String("校验失败 ") + err;
       return;
     }
-    if (writtenBytes == 0 || writtenBytes > updateTarget->size) {
-      updateResult = "<span class='bad'>固件大小异常: " + String(writtenBytes) + " 字节</span>";
-      return;
-    }
-    err = esp_ota_set_boot_partition(updateTarget);
-    if (err != ESP_OK) {
-      updateResult = "<span class='bad'>切换启动分区失败: " + String(esp_err_to_name(err)) + "</span>";
-      return;
-    }
-    updateDone = true;
     updateResult = "<span class='ok'>升级成功！已写入 " + targetLabel + "（" +
                    String(writtenBytes) + " 字节），重启后进入 APP。</span>";
-    Serial.printf("[OTA] Upgrade OK -> %s (%u bytes)\n", targetLabel.c_str(), (unsigned)writtenBytes);
   }
 }
 
@@ -313,9 +278,10 @@ static void handleReboot() {
 static void handleStatus() {
   if (!otaCheckAuth(server, netCfg)) return;
   String json = "{";
-  json += "\"role\":\"boot\",\"lan_ota\":1,";
+  json += OTA_ID_JSON "\"role\":\"boot\",\"lan_ota\":1,";
   json += "\"boot_id\":\"" + String(bootId) + "\",";
   const auto *target = bootUpdateTarget();
+  json += "\"offset\":" + String(target ? target->address : 0) + ",";
   json += "\"target\":\"" + String(target ? target->label : "") + "\",";
   json += "\"build\":\"" + String(__DATE__) + " " + __TIME__ + "\",";
   json += "\"wifi\":\"" + String(wifiConnected ? "sta" : "ap") + "\",";
@@ -331,7 +297,7 @@ static void handleStatus() {
 /* ---------------- 机器可读 JSON API（供脚本 / AI 自动闭环） ---------------- */
 
 static void handleApiHealth() {
-  server.send(200, "application/json", String("{\"ok\":true,\"role\":\"boot\",\"boot_id\":\"") + bootId + "\"}");
+  server.send(200, "application/json", String("{" OTA_ID_JSON "\"ok\":true,\"role\":\"boot\",\"boot_id\":\"") + bootId + "\"}");
 }
 
 // WebServer 先处理请求体再调用 POST handler。用 raw 回调按块写入，避免缓冲整个镜像。
@@ -408,6 +374,7 @@ static void handleApiRollback() {
 // 配网由 BOOT 处理。BLE 保持在线，连接成功后才持久化，失败时恢复旧网络。
 static void beginStation(const RobotNetConfig &cfg) {
   WiFi.persistent(false);
+  WiFi.setHostname(cfg.mdnsName);
   WiFi.setAutoReconnect(false);
   if (WiFi.getMode() & WIFI_STA) WiFi.STA.disconnect(false, 500);
   WiFi.mode(apStarted ? WIFI_AP_STA : WIFI_STA);
@@ -443,7 +410,7 @@ static void pollStation() {
   }
   if (online && !wifiConnected) {
     if (!webStarted) startWeb();
-    if (MDNS.begin(netCfg.mdnsName)) MDNS.addService("http", "tcp", 80);
+    if (MDNS.begin(netCfg.mdnsName)) MDNS.addService("http", "tcp", OTA_HTTP_PORT);
   }
   if (!online && wifiConnected) MDNS.end();
   wifiConnected = online;
@@ -485,7 +452,7 @@ static bool bleBootCommand(const char *json, char *reply, size_t cap) {
   }
   if (!strcmp(cmd, "wifi_status")) {
     snprintf(reply, cap,
-             "{\"ok\":true,\"saved\":%s,\"connected\":%s,\"result\":\"%s\",\"ip\":\"%s\",\"boot_id\":\"%s\"}",
+             "{" OTA_ID_JSON "\"ok\":true,\"saved\":%s,\"connected\":%s,\"result\":\"%s\",\"ip\":\"%s\",\"boot_id\":\"%s\"}",
              hasNetCfg ? "true" : "false", wifiConnected ? "true" : "false", wifiResult,
              wifiConnected ? WiFi.localIP().toString().c_str() : "0.0.0.0", bootId);
     return true;
@@ -493,7 +460,7 @@ static bool bleBootCommand(const char *json, char *reply, size_t cap) {
   if (!strcmp(cmd, "status")) {
     const auto *target = bootUpdateTarget();
     snprintf(reply, cap,
-             "{\"role\":\"boot\",\"proto\":2,\"lan_ota\":1,\"target\":\"%s\",\"last_app\":\"%s\",\"offset\":%u,\"ip\":\"%s\",\"rssi\":%d,\"running\":\"%s\","
+             "{" OTA_ID_JSON "\"role\":\"boot\",\"proto\":2,\"lan_ota\":1,\"target\":\"%s\",\"last_app\":\"%s\",\"offset\":%u,\"ip\":\"%s\",\"rssi\":%d,\"running\":\"%s\","
              "\"next_boot\":\"%s\",\"prev_slot\":\"%s\",\"build\":\"%s %s\","
              "\"uptime_ms\":%u,\"ble_mtu\":%u,\"mdns\":\"%s.local\"}",
              target ? target->label : "", bootLastApp().c_str(), target ? (unsigned)target->address : 0,
@@ -611,12 +578,19 @@ static void startWeb() {
 void setup() {
   Serial.begin(115200);
   delay(200);
+#ifdef OTA_CAMERA
+  pinMode(32, OUTPUT);
+  digitalWrite(32, HIGH);  // PWDN
+  pinMode(4, OUTPUT);
+  digitalWrite(4, LOW);
+#else
   pinMode(BOOT_LED_PIN, OUTPUT);
   pinMode(0, INPUT_PULLUP);
+#endif
   hasNetCfg = otaNetLoad(netCfg);
-  // 未配网时优先 BLE，短按 BOOT 开热点，减少 USB 供电时的负载。
+  // 未配网优先 BLE。仅主板支持按键开热点，摄像头 GPIO0 为 XCLK。
   snprintf(bootId, sizeof(bootId), "%08x%08x", (unsigned)esp_random(), (unsigned)esp_random());
-  bleOtaStart(&bleBootHandlers, "ZHX_TEC");
+  bleOtaStart(&bleBootHandlers, OTA_BLE_NAME);
   if (hasNetCfg) beginStation(netCfg);
 }
 
@@ -624,17 +598,20 @@ void loop() {
   // 固件会话独占 Flash。BLE 回调只入队，避免与 HTTP 上传并发操作分区。
   if (!bootFlashReady() && !rebootPending) {
     pollStation();
+#ifndef OTA_CAMERA
     if (!apStarted && !tryingWifi && !wifiConnected && digitalRead(0) == LOW) {
       WiFi.persistent(false);
       WiFi.mode(hasNetCfg ? WIFI_AP_STA : WIFI_AP);
       apStarted = WiFi.softAP(BOOT_AP_SSID, BOOT_AP_PASS);
       if (apStarted && !webStarted) startWeb();
     }
+#endif
     if (webStarted && !tryingWifi) server.handleClient();
   }
   bleOtaPoll();
   if (!bleOtaConnected()) delay(2);
 
+#ifndef OTA_CAMERA
   // AP 模式慢闪指示；局域网连接常亮
   static uint32_t lastBlink = 0;
   if (!wifiConnected && millis() - lastBlink > 800) {
@@ -644,6 +621,7 @@ void loop() {
     digitalWrite(BOOT_LED_PIN, HIGH);
   }
 
+#endif
   if (rebootPending && millis() >= rebootAt) {
     esp_restart();
   }

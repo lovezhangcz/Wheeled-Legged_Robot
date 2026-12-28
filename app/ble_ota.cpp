@@ -3,10 +3,14 @@
 #include "ble_proto.h"
 #include "ota_common.h"
 
+#ifdef OTA_CAMERA
+#include <NimBLEDevice.h>
+#else
 #include <BLEDevice.h>
 #include <BLEServer.h>
 #include <BLEUtils.h>
 #include <BLE2902.h>
+#endif
 #include <atomic>
 #include <stdio.h>
 #include <stdlib.h>
@@ -156,8 +160,16 @@ static void sendNext() {
     gTxLen = gTxOff = 0;
     return;
   }
+#ifdef OTA_CAMERA
+  // NimBLE 的无参 notify 会合并尚未发出的更新，分片须单独入队。
+  if (!gTxChar->notify(chunk, n)) {
+    gTxOff -= n;
+    delay(2);
+  }
+#else
   gTxChar->setValue(chunk, n);
   gTxChar->notify();
+#endif
 }
 
 /* ---------------- 命令处理 ---------------- */
@@ -178,7 +190,7 @@ static void handleCommand(const char *line) {
   /* 1) 通用命令 */
   if (!strcmp(cmd, "ping")) {
     snprintf(reply, sizeof(reply),
-             "{\"ok\":true,\"role\":\"%s\",\"authed\":%s,\"mtu\":%u,\"fw_active\":%u}",
+             "{" OTA_ID_JSON "\"ok\":true,\"role\":\"%s\",\"authed\":%s,\"mtu\":%u,\"fw_active\":%u}",
              gHandlers->role, gAuthed ? "true" : "false",
              (unsigned)gMtu.load(), (unsigned)gFw.active);
     bleOtaNotify(reply);
@@ -306,17 +318,29 @@ static void handleCommand(const char *line) {
 /* ---------------- BLE GATT 回调 ---------------- */
 
 class BleOtaServerCb : public BLEServerCallbacks {
+#ifdef OTA_CAMERA
+  void onConnect(BLEServer *server, NimBLEConnInfo &info) override {
+    gMtu = info.getMTU();
+    if (gMtu == 23) ble_gattc_exchange_mtu(info.getConnHandle(), nullptr, nullptr);
+    if (gHandlers->onFwWrite) server->updateConnParams(info.getConnHandle(), 6, 12, 0, 500);
+#else
   void onConnect(BLEServer *server, esp_ble_gatts_cb_param_t *param) override {
     // BOOT 请求 7.5~15 ms 的连接间隔。中心设备可以保留原参数。
     if (gHandlers->onFwWrite) server->updateConnParams(param->connect.remote_bda, 6, 12, 0, 500);
     gMtu = 23;
+#endif
     gConnected = true;
     ++gGeneration;
   }
+#ifdef OTA_CAMERA
+  void onMTUChange(uint16_t mtu, NimBLEConnInfo &) override { gMtu = mtu; }
+  void onDisconnect(BLEServer *, NimBLEConnInfo &, int) override {
+#else
   void onMtuChanged(BLEServer *, esp_ble_gatts_cb_param_t *param) override {
     gMtu = param->mtu.mtu;
   }
   void onDisconnect(BLEServer *) override {
+#endif
     gConnected = false;
     ++gGeneration;
     BLEDevice::startAdvertising();
@@ -327,13 +351,22 @@ class BleOtaRxCb : public BLECharacteristicCallbacks {
   bool firmware;
 public:
   explicit BleOtaRxCb(bool fw) : firmware(fw) {}
+#ifdef OTA_CAMERA
+  void onWrite(BLECharacteristic *c, NimBLEConnInfo &info) override {
+    gMtu = info.getMTU();
+#else
   void onWrite(BLECharacteristic *c) override {
+#endif
     RxFrame f;
     if (!c->getLength() || c->getLength() > sizeof(f.bytes)) return;
     f.generation = gGeneration.load();
     f.firmware = firmware;
     f.len = c->getLength();
+#ifdef OTA_CAMERA
+    memcpy(f.bytes, c->getValue().data(), f.len);
+#else
     memcpy(f.bytes, c->getData(), f.len);
+#endif
     // 队列满时由 fw_sync 确认缺口，客户端从最后成功写入的位置重发。
     xQueueSend(gRxQueue, &f, 0);
   }
@@ -405,10 +438,14 @@ void bleOtaStart(const BleOtaHandlers *handlers, const char *deviceName) {
 
   BLEService *pService = gServer->createService(BLE_NUS_SERVICE_UUID);
 
+#ifdef OTA_CAMERA
+  auto *pRx = pService->createCharacteristic(BLE_NUS_RX_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+  gTxChar = pService->createCharacteristic(BLE_NUS_TX_UUID, NIMBLE_PROPERTY::NOTIFY);
+  auto *pFw = pService->createCharacteristic(BLE_NUS_FW_UUID, NIMBLE_PROPERTY::WRITE_NR);
+#else
   BLECharacteristic *pRx = pService->createCharacteristic(
     BLE_NUS_RX_UUID,
     BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
-  pRx->setCallbacks(new BleOtaRxCb(false));
 
   gTxChar = pService->createCharacteristic(
     BLE_NUS_TX_UUID, BLECharacteristic::PROPERTY_NOTIFY);
@@ -416,12 +453,19 @@ void bleOtaStart(const BleOtaHandlers *handlers, const char *deviceName) {
 
   BLECharacteristic *pFw = pService->createCharacteristic(
     BLE_NUS_FW_UUID, BLECharacteristic::PROPERTY_WRITE_NR);
+#endif
+  pRx->setCallbacks(new BleOtaRxCb(false));
   pFw->setCallbacks(new BleOtaRxCb(true));
 
   pService->start();
   BLEAdvertising *pAdv = BLEDevice::getAdvertising();
   pAdv->addServiceUUID(BLE_NUS_SERVICE_UUID);
+#ifdef OTA_CAMERA
+  pAdv->enableScanResponse(true);
+  pAdv->setName(deviceName);
+#else
   pAdv->setScanResponse(true);
+#endif
   pAdv->start();
 
   Serial.printf("[BLE] GATT ready: %s | role=%s | RX/TX/FW=%s/%s/%s\n",

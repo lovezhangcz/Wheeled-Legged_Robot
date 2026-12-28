@@ -1,5 +1,5 @@
 /* ota_common.h —— boot 与 app 工程共用的局域网 OTA 基础模块
- * 目标平台：ESP32-S3 / Arduino-ESP32 3.1.3
+ * 目标平台：ESP32-S3 与 ESP32-CAM / Arduino-ESP32 3.1.3
  * 共用分区表：partitions.csv（factory = boot，ota_0 / ota_1 = app 双槽）
  * 注意：boot/ 与 app/ 中的 ota_common.{h,cpp} 必须保持完全一致。
  */
@@ -16,7 +16,27 @@
 #include <esp_system.h>
 
 #define OTA_NVS_NAMESPACE     "ota_net"
+#ifdef OTA_CAMERA
+#if !defined(CONFIG_IDF_TARGET_ESP32)
+#error "OTA_CAMERA requires classic ESP32"
+#endif
+#define OTA_BOARD             "camera"
+#define OTA_BLE_NAME          "ZHX_CAM"
+#define OTA_DEFAULT_MDNS      "wheelcam"
+#define OTA_HTTP_PORT         8081
+#define OTA_HTTP_SUFFIX       ":8081"
+#define OTA_DEFAULT_HOST      201
+#else
+#define OTA_BOARD             "robot"
+#define OTA_BLE_NAME          "ZHX_TEC"
 #define OTA_DEFAULT_MDNS      "wheelrobot"
+#define OTA_HTTP_PORT         80
+#define OTA_HTTP_SUFFIX       ""
+#define OTA_DEFAULT_HOST      200
+#endif
+#define OTA_ID_JSON           "\"board\":\"" OTA_BOARD "\",\"port\":" OTA_STR(OTA_HTTP_PORT) ","
+#define OTA_STR(x) OTA_STR_IMPL(x)
+#define OTA_STR_IMPL(x) #x
 #define OTA_DEFAULT_AP_PASS   "12345678"
 #define OTA_DEFAULT_OTA_USER  "admin"
 #define OTA_DEFAULT_OTA_PASS  "12345678"
@@ -51,6 +71,7 @@ bool otaNetConnect(const RobotNetConfig &cfg, uint32_t timeoutMs = OTA_CONNECT_T
 /* HTTP Basic Auth 鉴权；失败时自动回 401 */
 bool otaCheckAuth(WebServer &server, const RobotNetConfig &cfg);
 
+bool otaEnterFactory();
 String otaCurrentPartition();       // 当前运行分区 label
 String otaBootPartition();          // 下次启动分区 label
 String otaPrevSlot();               // 上一次成功运行的 app 槽位（用于回滚）

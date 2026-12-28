@@ -130,9 +130,13 @@ class TestOta(unittest.IsolatedAsyncioTestCase):
     async def test_two_rounds_wifi(self):
         await self.check_two_rounds("wifi")
 
-    async def check_two_rounds(self, transport):
+    async def test_camera_rounds_on_both_transports(self):
+        for transport in ("wifi", "ble"):
+            await self.check_two_rounds(transport, "camera")
+
+    async def check_two_rounds(self, transport, board="robot"):
         image = bytes(range(256)) * 14
-        args = Namespace(name="ZHX_TEC", address=None, repeat=2, password="pw",
+        args = Namespace(board=board, name=ble_loop.NAMES[board], address=None, repeat=2, password="pw",
                          firmware="test.bin", transport=transport)
         roles = ["app", "boot", "app", "app", "boot", "app"]
         slots = ["ota_0", "ota_1", "ota_1", "ota_1", "ota_0", "ota_0"]
@@ -164,13 +168,15 @@ class TestOta(unittest.IsolatedAsyncioTestCase):
                 if uuid == RX_UUID:
                     cmd = json.loads(data)["cmd"]
                     msg = dict(ok=True, role=self.role)
+                    if board == "camera":
+                        msg.update(board=board, port=8081)
                     if cmd == "status":
                         if self.role == "app":
                             msg.update(ota_proto=2, running=self.slot, next_boot=self.slot,
                                        sha256=image[-32:].hex())
                         else:
                             msg.update(proto=2, running="factory", target=self.slot, lan_ota=1,
-                                       offset=0x210000 if self.slot == "ota_0" else 0x430000)
+                                       offset=ble_loop.OFFSETS[board][self.slot])
                     if cmd == "wifi_status":
                         msg.update(connected=True, saved=True, ip="192.168.1.5", boot_id=self.slot)
                     if cmd == "ota_enter":
@@ -182,10 +188,14 @@ class TestOta(unittest.IsolatedAsyncioTestCase):
                 await super().write_gatt_char(uuid, data, response)
 
         found = Namespace(address="test_address")
+        def upload_without_ble(*_):
+            self.assertFalse(sessions[-1].is_connected)
+            return {"unconfirmed": True} if len(sessions) == 2 else {"ok": True}
+
         with (patch.object(ble_loop, "BleakClient", Device),
               patch.object(ble_loop, "find_device", AsyncMock(return_value=found)) as find,
               patch.object(ble_loop, "read_image", return_value=image),
-              patch.object(ble_loop, "lan_upload") as upload,
+              patch.object(ble_loop, "lan_upload", side_effect=upload_without_ble) as upload,
               patch.object(ble_loop.asyncio, "sleep", AsyncMock()),
               patch("builtins.print")):
             self.assertEqual(await ble_loop.cmd_flash(args), 0)
@@ -210,6 +220,25 @@ class TestOta(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(dev.ended)
         for index in (0, 3):
             self.assertIn("ota_enter", sessions[index].commands)
+
+    def test_cross_flash_rejected(self):
+        body = bytearray(512)
+        body[0], body[23] = 0xe9, 1
+        body[32:36] = bytes.fromhex("3254cdab")
+        body.extend(b'"board":"camera","port":8081,"role":"app","ota_proto":2,"flash_mode":"dio"')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "image.bin")
+            path.write_bytes(body + hashlib.sha256(body).digest())
+            read_image(path, "camera")
+            with self.assertRaises(ValueError):
+                read_image(path, "robot")
+            body[12] = 9
+            path.write_bytes(body + hashlib.sha256(body).digest())
+            with self.assertRaises(ValueError):
+                read_image(path, "camera")
+        for identity in ({}, {"board": "robot", "port": 80}, {"board": "camera", "port": 80}):
+            with self.assertRaises(RuntimeError):
+                ble_loop.check_board(identity, "camera")
 
     def test_bad_image_before_connection(self):
         body = bytearray(512)

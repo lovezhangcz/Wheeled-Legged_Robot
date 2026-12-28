@@ -93,15 +93,7 @@ bool otaAppPoll() {
     // 先停机，再等另一核发完 BLE 或 HTTP 应答。
     int32_t remaining = (int32_t)(deadline - millis());
     delay(remaining > 300 ? remaining : 300);
-    // 切换到 factory 会清空 otadata，在这之前可靠保存来源，供下一次 A/B 选槽。
-    String current = otaCurrentPartition();
-    Preferences prefs;
-    bool saved = (current == "ota_0" || current == "ota_1") && prefs.begin(OTA_NVS_NAMESPACE, false);
-    if (saved) {
-      saved = prefs.putString("last_app", current) == current.length();
-      prefs.end();
-    }
-    if (!saved || !otaSetBootPartition("factory")) {
+    if (!otaEnterFactory()) {
       Serial.println("[OTA] Could not enter factory, restarting current APP");
     }
     Serial.println("[OTA] Rebooting into BOOT...");

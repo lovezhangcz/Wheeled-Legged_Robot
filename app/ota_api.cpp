@@ -96,7 +96,7 @@ static String statusJson() {
   RobotNetConfig cfg;
   otaNetLoad(cfg);
   String json = "{";
-  json += "\"role\":\"app\",\"ota_proto\":2,\"flash_mode\":\"dio\",";
+  json += OTA_ID_JSON "\"role\":\"app\",\"ota_proto\":2,\"flash_mode\":\"dio\",";
   json += "\"sha256\":\"" + String(imageSha) + "\",";
   json += "\"balancing\":" + String(balancing ? "true" : "false") + ",";
   json += "\"battery_flag\":" + String((int)battery_status_flag) + ",";

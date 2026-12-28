@@ -34,9 +34,9 @@ import urllib.error
 import urllib.request
 
 if __package__:
-    from .ota_image import read_image, verify_app
+    from .ota_image import NAMES, OFFSETS, check_board, endpoint, read_image, verify_app
 else:
-    from ota_image import read_image, verify_app
+    from ota_image import NAMES, OFFSETS, check_board, endpoint, read_image, verify_app
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOG_DIR = os.path.join(ROOT, "tools", "loop_logs")
@@ -87,24 +87,45 @@ def api(host, user, password, path, method="GET", payload=None, raw=None, timeou
             detail = e.read().decode("utf-8", "replace").strip()
         raise RobotError("HTTP %d %s -> %s: %s" % (e.code, method, path, detail))
     except Exception as e:
-        raise RobotError("连接失败 %s: %s" % (url, e))
+        raise RobotError("连接失败 %s: %s" % (url, e)) from e
 
 
-def upload_boot(host, user, password, image, target, boot_id):
+def require_board(status, board):
+    try:
+        check_board(status, board)
+    except RuntimeError as exc:
+        raise RobotError(str(exc)) from exc
+
+
+def upload_boot(host, user, password, image, target, boot_id, board="robot"):
     """先比对本次 BOOT 启动标识，再发送认证信息与固件。"""
     health = api(host, None, None, "/api/health")
+    require_board(health, board)
     if (not boot_id or not health.get("ok") or health.get("role") != "boot"
             or health.get("boot_id") != boot_id):
         raise RobotError("局域网地址与本次 BOOT 不符，请重新查询 IP")
     status = api(host, user, password, "/api/status")
+    require_board(status, board)
     if target is None:
         target = status.get("target")
     if (status.get("role") != "boot" or status.get("running") != "factory"
             or status.get("lan_ota") != 1 or status.get("boot_id") != boot_id
-            or target not in ("ota_0", "ota_1") or status.get("target") != target):
+            or target not in OFFSETS[board] or status.get("target") != target
+            or (("offset" in status or board == "camera") and status.get("offset") != OFFSETS[board][target])):
         raise RobotError("BOOT 版本、启动标识或目标分区不符")
-    result = api(host, user, password, "/api/flash", method="POST", raw=image,
-                 extra_headers={"X-Robot-Boot": boot_id}, timeout=120)
+    try:
+        result = api(host, user, password, "/api/flash", method="POST", raw=image,
+                     extra_headers={"X-Robot-Boot": boot_id}, timeout=180)
+    except RobotError as exc:
+        cause = exc.__cause__
+        if isinstance(cause, urllib.error.URLError):
+            cause = cause.reason
+        if not isinstance(cause, (TimeoutError, ConnectionResetError, ConnectionAbortedError,
+                                  BrokenPipeError)):
+            raise
+        # 设备可能已写入且正在重启。两个调用方都必须继续按目标槽及镜像摘要验收。
+        print(f"[flash] 上传连接中断或超时（{cause}），不重传，等待 APP 回读校验", flush=True)
+        return {"target": target, "unconfirmed": True}
     if (not result.get("ok") or not result.get("reboot")
             or result.get("target") != target or result.get("bytes") != len(image)):
         raise RobotError(f"固件写入结果不符，请检查设备状态 {result}")
@@ -154,18 +175,19 @@ def build_app():
     return fw
 
 
-def flash(host, user, password, firmware_path):
+def flash(host, user, password, firmware_path, board="robot"):
     """全自动固件升级：进 BOOT -> 裸二进制上传 -> 等待 APP 上线 -> 校验分区。"""
     if not os.path.isfile(firmware_path):
         raise RobotError("固件不存在: " + firmware_path)
     try:
-        raw = read_image(firmware_path)
+        raw = read_image(firmware_path, board)
     except ValueError as exc:
         raise RobotError(str(exc)) from exc
     if b'"maintenance":true' in raw:
         raise RobotError("维护版关闭 Wi-Fi，请用 ble_loop.py flash --transport wifi 通过蓝牙做重启校验")
     size = len(raw)
     cur, st = probe(host, user, password)
+    require_board(st, board)
     print("[flash] 当前角色=%s, 固件=%s (%d bytes)" % (cur, os.path.basename(firmware_path), size), flush=True)
 
     if cur == "app":
@@ -181,12 +203,12 @@ def flash(host, user, password, firmware_path):
         before_slot = None
 
     target = {"ota_0": "ota_1", "ota_1": "ota_0"}.get(before_slot)
-    res = upload_boot(host, user, password, raw, target, st.get("boot_id"))
+    res = upload_boot(host, user, password, raw, target, st.get("boot_id"), board)
     print("[flash] 写入结果: %s" % res, flush=True)
 
     app_st = wait_for(host, user, password, "app", timeout=40)
     try:
-        verify_app(app_st, res["target"], raw)
+        verify_app(app_st, res["target"], raw, board)
     except RuntimeError as exc:
         raise RobotError(str(exc)) from exc
     print("[flash] APP 已上线: running=%s build=%s" % (app_st.get("running"), app_st.get("build")), flush=True)
@@ -363,7 +385,8 @@ def run_loop(host, user, password, firmware, rounds, seconds, armed, persist, bu
 
 def main():
     p = argparse.ArgumentParser(description="轮腿机器人局域网自动闭环调试")
-    p.add_argument("--host", default=DEFAULT_HOST)
+    p.add_argument("--board", choices=NAMES, default="robot")
+    p.add_argument("--host")
     p.add_argument("--user", default=DEFAULT_USER)
     p.add_argument("--pass", dest="password", default=DEFAULT_PASS)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -399,12 +422,19 @@ def main():
     sub.add_parser("rollback", help="在 BOOT 中回滚上一可用槽位")
 
     a = p.parse_args()
+    default = "wheelcam.local" if a.board == "camera" else DEFAULT_HOST
+    a.host = endpoint(a.host or default, a.board)
+    if a.board == "camera" and (a.cmd not in ("probe", "status", "flash", "rollback") or getattr(a, "build", False)):
+        p.error("摄像头请用 build_ota.py camera_app 编译，只支持 probe/status/flash/rollback")
     try:
         if a.cmd == "probe":
             role, st = probe(a.host, a.user, a.password)
+            require_board(st, a.board)
             print(json.dumps({"role": role, "status": st}, ensure_ascii=False, indent=2))
         elif a.cmd == "status":
-            print(json.dumps(api(a.host, a.user, a.password, "/api/status"), ensure_ascii=False, indent=2))
+            st = api(a.host, a.user, a.password, "/api/status")
+            require_board(st, a.board)
+            print(json.dumps(st, ensure_ascii=False, indent=2))
         elif a.cmd == "config":
             print(json.dumps(api(a.host, a.user, a.password, "/api/config"), ensure_ascii=False, indent=2))
         elif a.cmd == "telemetry":
@@ -412,7 +442,7 @@ def main():
             print(json.dumps({"raw": data} if a.raw else metrics(data), ensure_ascii=False, indent=2))
         elif a.cmd == "flash":
             fw = build_app() if a.build else a.firmware
-            print(json.dumps(flash(a.host, a.user, a.password, fw), ensure_ascii=False, indent=2))
+            print(json.dumps(flash(a.host, a.user, a.password, fw, a.board), ensure_ascii=False, indent=2))
         elif a.cmd == "tune":
             print(json.dumps(tune(a.host, a.user, a.password, a.seconds, a.rounds, a.step,
                                   a.keys, a.armed, a.persist), ensure_ascii=False, indent=2))
@@ -420,8 +450,11 @@ def main():
             run_loop(a.host, a.user, a.password, a.firmware, a.rounds, a.seconds,
                      a.armed, a.persist, a.build)
         elif a.cmd == "rollback":
-            api(a.host, a.user, a.password, "/api/ota/enter", method="POST")
-            wait_for(a.host, a.user, a.password, "boot", timeout=25)
+            role, st = probe(a.host, a.user, a.password)
+            require_board(st, a.board)
+            if role == "app":
+                api(a.host, a.user, a.password, "/api/ota/enter", method="POST")
+                require_board(wait_for(a.host, a.user, a.password, "boot", timeout=25), a.board)
             print(json.dumps(api(a.host, a.user, a.password, "/api/rollback", method="POST"),
                              ensure_ascii=False, indent=2))
     except RobotError as e:

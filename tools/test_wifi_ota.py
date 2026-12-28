@@ -88,7 +88,7 @@ class HttpOnlyTests(unittest.TestCase):
               patch("builtins.print")):
             result = robot_loop.flash("robot", "u", "p", __file__)
             self.assertEqual(result["running_after"], "ota_1")
-            upload.assert_called_once_with("robot", "u", "p", image, "ota_1", "123")
+            upload.assert_called_once_with("robot", "u", "p", image, "ota_1", "123", "robot")
             with self.assertRaises(robot_loop.RobotError):
                 robot_loop.flash("robot", "u", "p", __file__)
 
@@ -133,6 +133,20 @@ class LanTests(unittest.TestCase):
     def upload(self):
         return robot_loop.upload_boot(self.host, "u", "p", self.image, "ota_0", "123")
 
+    def test_camera_port_and_slot(self):
+        self.assertEqual(robot_loop.endpoint("wheelcam.local", "camera"), "wheelcam.local:8081")
+        self.health.update(board="camera", port=8081)
+        self.status.update(board="camera", port=8081, offset=0x160000)
+        with self.assertRaises(robot_loop.RobotError):
+            self.upload()
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(robot_loop.upload_boot(self.host, "u", "p", self.image, "ota_0",
+                                                "123", "camera"), self.result)
+        self.status["offset"] = 0x210000
+        with self.assertRaises(robot_loop.RobotError):
+            robot_loop.upload_boot(self.host, "u", "p", self.image, "ota_0", "123", "camera")
+        self.assertEqual(sum(call[0] == "/api/flash" for call in self.calls), 1)
+
     def test_stream(self):
         self.assertEqual(self.upload(), self.result)
         self.assertEqual([x[0] for x in self.calls], ["/api/health", "/api/status", "/api/flash"])
@@ -166,6 +180,25 @@ class LanTests(unittest.TestCase):
         self.result["bytes"] -= 1
         with self.assertRaises(robot_loop.RobotError):
             self.upload()
+
+    def test_post_disconnect_requires_matching_app_without_replay(self):
+        error = robot_loop.RobotError("upload timeout")
+        error.__cause__ = TimeoutError()
+        reset = robot_loop.RobotError("connection reset")
+        reset.__cause__ = ConnectionResetError()
+        app = dict(role="app", ota_proto=2, running="ota_0", next_boot="ota_0",
+                   sha256=self.image[-32:].hex())
+        with (patch.object(robot_loop, "read_image", return_value=self.image),
+              patch.object(robot_loop, "probe", return_value=("boot", self.health)),
+              patch.object(robot_loop, "api", side_effect=[
+                  self.health, self.status, error, self.health, self.status, reset]) as api,
+              patch.object(robot_loop, "wait_for", side_effect=[app, dict(app, sha256="wrong")]),
+              patch("builtins.print")):
+            self.assertTrue(robot_loop.flash(self.host, "u", "p", __file__)["ok"])
+            with self.assertRaises(robot_loop.RobotError):
+                robot_loop.flash(self.host, "u", "p", __file__)
+            self.assertEqual([c.args[3] for c in api.call_args_list],
+                             ["/api/health", "/api/status", "/api/flash"] * 2)
 
 
 if __name__ == "__main__":

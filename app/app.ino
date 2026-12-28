@@ -316,7 +316,7 @@ void setup() {
 #endif
   Serial.println("[OTA] 升级入口: /ota/enter  或长按板载 BOOT 键 3 秒");
 
-  bleOtaStart(&bleAppHandlers, "ZHX_TEC");
+  bleOtaStart(&bleAppHandlers, OTA_BLE_NAME);
   webConfig.startWebTask();
 #ifdef ROBOT_OTA_MAINTENANCE
   Serial.println("[OTA] Maintenance build, actuators disabled");
