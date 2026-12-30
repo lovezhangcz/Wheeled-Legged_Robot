@@ -22,7 +22,7 @@ def stage_camera(sketch):
     if sketch == "boot":
         files += [ROOT / "boot" / f for f in ("boot.ino", "boot_flash.cpp", "boot_flash.h")]
     else:
-        files += [ROOT / "camera/camera.ino", ROOT / "camera/preview.h"]
+        files += [ROOT / "camera" / f for f in ("camera.ino", "preview.h", "audio_io.h", "audio_io.cpp")]
     for src in files:
         dest = stage / src.name
         if not dest.exists() or src.read_bytes() != dest.read_bytes():

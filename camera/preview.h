@@ -15,6 +15,10 @@ button,select{font:inherit;border:1px solid #39505f;border-radius:8px;background
 select{display:block;width:100%;margin-top:7px;font-size:15px;color:#fff}
 #pause{background:#71e6c6;color:#082721;font-weight:600;min-width:94px}
 footer{margin-top:24px;border-top:1px solid #293844;padding-top:16px}footer button{white-space:nowrap}
+.sound{margin-top:18px;border-top:1px solid #293844;padding-top:14px}
+.sound .row{padding:6px 0;justify-content:flex-start}.sound select{width:auto;margin:0}
+.sound button{font-size:14px}.sound button[aria-pressed=true]{color:#71e6c6;border-color:currentColor}
+#audioState{font-size:13px;color:#b8cbd8}button:disabled{opacity:.55}
 @media(max-width:680px){.controls{grid-template-columns:1fr 1fr}select{padding:10px 4px}.row{font-size:13px;padding:10px}}
 </style>
 <header><h1>WheelCam</h1><small>ESP32-CAM · 局域网预览</small></header>
@@ -26,6 +30,15 @@ footer{margin-top:24px;border-top:1px solid #293844;padding-top:16px}footer butt
 <label>传输方式<select id="mode"><option value="stream">MJPEG 连续流</option><option value="single">JPEG 逐帧</option></select></label>
 <label>JPEG 画质<select id="quality"><option value="12">清晰</option><option value="22" selected>均衡</option><option value="34">省流</option></select></label>
 <button id="pause">暂停</button></div>
+<div class="sound">
+<div class="row"><strong>音频</strong><span id="audioState" role="status">监听关闭</span></div>
+<div class="row"><button id="listen" aria-pressed="false">开始监听</button>
+<select id="side" aria-label="麦克风声道"><option value="left">左声道</option><option value="right">右声道</option></select>
+<meter id="level" min="0" max="1" value="0" aria-label="麦克风电平"></meter></div>
+<div class="row"><button id="tone">低音量试音</button><button id="file">播放音频文件</button>
+<input hidden id="clip" type="file" accept="audio/*"><button id="mute">停止音频</button></div>
+<small>文件仅播放前 5 秒。监听建议戴耳机，听不到声音可切换声道。</small>
+</div>
 <footer><span>画面卡顿时可降低分辨率，或把画质调至“省流”。</span><button id="boot">进入 BOOT 升级</button></footer>
 <script>
 const el=id=>document.getElementById(id), size=el('size'), mode=el('mode'), state=el('state'), stats=el('stats');
@@ -33,6 +46,85 @@ const quality=el('quality');
 const screenEl=el('screen'),ctx=screenEl.getContext('2d'),pause=el('pause'),boot=el('boot');
 let current,paused=false,upgrading=false;
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const listen=el('listen'),side=el('side'),notice=el('audioState'),level=el('level');
+let mic,context,upload;
+function endMic(){
+  mic?.abort();mic=null;
+  if(context)context.close().catch(()=>{});
+  context=null;level.value=0;
+  listen.textContent='开始监听';listen.setAttribute('aria-pressed','false');
+  notice.textContent='监听关闭';
+}
+async function monitor(){
+  endMic();
+  const ctrl=mic=new AbortController();
+  try{
+    const ctx=context=new AudioContext();
+    listen.textContent='关闭监听';listen.setAttribute('aria-pressed','true');
+    notice.textContent='正在连接麦克风…';
+    await ctx.resume();
+    const r=await fetch('/audio.pcm?slot='+side.value,{signal:ctrl.signal,cache:'no-store'});
+    if(!r.ok)throw Error(r.status===409?'麦克风被占用':'监听失败 '+r.status);
+    const reader=r.body.getReader();
+    let tail=new Uint8Array(),next=0;
+    while(!ctrl.signal.aborted){
+      const {value,done}=await reader.read();
+      if(done)throw Error('监听已断开');
+      if(ctrl!==mic)return;
+      const data=new Uint8Array(tail.length+value.length);
+      data.set(tail);data.set(value,tail.length);
+      const n=Math.floor(data.length/2);
+      if(n<320){tail=data;continue}
+      tail=data.slice(2*n);
+      const pcm=new DataView(data.buffer),buf=ctx.createBuffer(1,n,8000),samples=buf.getChannelData(0);
+      let peak=0;
+      for(let i=0;i<n;i++){samples[i]=pcm.getInt16(i*2,true)/32768;peak=Math.max(peak,Math.abs(samples[i]))}
+      level.value=Math.sqrt(peak);notice.textContent=peak?'正在监听':'无信号，可切换声道';
+      if(next>ctx.currentTime+0.5)continue;
+      const player=ctx.createBufferSource();player.buffer=buf;player.connect(ctx.destination);
+      if(next<ctx.currentTime)next=ctx.currentTime+0.12;
+      player.start(next);next+=buf.duration;
+    }
+  }catch(e){if(ctrl===mic){endMic();notice.textContent=e.message}}
+}
+listen.onclick=()=>mic?endMic():monitor();
+side.onchange=()=>{if(mic)monitor()};
+async function speaker(file){
+  if(upload||upgrading)return;
+  const ctrl=upload=new AbortController();
+  el('tone').disabled=el('file').disabled=true;
+  try{
+    let samples;
+    if(file){
+      if(file.size>10*1024*1024)throw Error('请选择小于 10 MB 的文件');
+      const offline=new OfflineAudioContext(1,80000,16000);
+      const decoded=await offline.decodeAudioData(await file.arrayBuffer());
+      const src=offline.createBufferSource();src.buffer=decoded;src.connect(offline.destination);src.start();
+      samples=(await offline.startRendering()).getChannelData(0).subarray(0,decoded.length);
+    }else{
+      samples=new Float32Array(4800);
+      for(let i=0;i<samples.length;i++)samples[i]=0.12*Math.sin(i*Math.PI/10)*Math.min(1,i/160,(4799-i)/160);
+    }
+    if(ctrl.signal.aborted)return;
+    const data=new DataView(new ArrayBuffer(samples.length*2));
+    for(let i=0;i<samples.length;i++)data.setInt16(2*i,32767*Math.max(-1,Math.min(1,samples[i])),true);
+    notice.textContent='正在发送…';
+    const r=await fetch('/api/audio/play',{method:'POST',signal:ctrl.signal,
+      headers:{'Content-Type':'application/octet-stream'},body:data.buffer});
+    if(!r.ok)throw Error(r.status===409?'喇叭忙，请稍后重试':'播放失败 '+r.status);
+    notice.textContent='已发送至喇叭';
+  }catch(e){if(!ctrl.signal.aborted)notice.textContent=e.message}
+  finally{upload=null;el('tone').disabled=el('file').disabled=false}
+}
+el('tone').onclick=()=>speaker();
+el('file').onclick=()=>el('clip').click();
+el('clip').onchange=e=>{const f=e.target.files[0];e.target.value='';if(f)speaker(f)};
+el('mute').onclick=async()=>{
+  endMic();upload?.abort();
+  try{const r=await fetch('/api/audio/stop',{method:'POST'});if(!r.ok)throw Error()}
+  catch{notice.textContent='停止请求失败'}
+};
+document.addEventListener('visibilitychange',()=>{if(document.hidden)endMic()});
 async function* parts(reader){
   let buf=new Uint8Array(0),len=0;
   const decoder=new TextDecoder();
@@ -109,7 +201,7 @@ pause.onclick=()=>{paused=!paused;pause.textContent=paused?'继续':'暂停';pla
 document.addEventListener('visibilitychange',play);
 boot.onclick=async()=>{
   if(!confirm('停止预览并进入摄像头 BOOT？'))return;
-  upgrading=true;play();boot.disabled=true;state.textContent='正在进入 BOOT…';
+  upgrading=true;endMic();upload?.abort();play();boot.disabled=true;state.textContent='正在进入 BOOT…';
   try{
     const r=await fetch('/api/ota/enter',{method:'POST'});
     if(!r.ok)throw Error();

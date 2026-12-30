@@ -3,6 +3,7 @@
 #include "ota_common.h"
 #include "ble_ota.h"
 #include "preview.h"
+#include "audio_io.h"
 #include <sys/socket.h>
 
 #ifndef OTA_CAMERA
@@ -78,6 +79,7 @@ static String statusJson() {
   json += "\"camera_ready\":" + String(cameraReady ? "true" : "false") + ",";
   json += "\"width\":" + String(frameWidth) + ",\"quality\":" + String(jpegQuality) + ",";
   json += "\"streaming\":" + String(viewer.fd() >= 0 ? "true" : "false") + ",";
+  json += "\"audio\":" + AudioIO::status() + ",";
   json += "\"psram\":" + String(ESP.getPsramSize()) + ",";
   json += "\"heap\":" + String(ESP.getFreeHeap()) + ",";
   json += "\"uptime_ms\":" + String(millis()) + "}";
@@ -253,6 +255,7 @@ static void pumpStream() {
 }
 
 static void setupWeb() {
+  AudioIO::setup(server, network);
   server.on("/api/status", HTTP_GET, []() { server.send(200, "application/json", statusJson()); });
   server.on("/api/ota/enter", HTTP_POST, []() {
     if (otaCheckAuth(server, network)) server.send(200, "application/json", requestBoot());
@@ -293,6 +296,7 @@ void setup() {
 void loop() {
   bleOtaPoll();
   if (enterAt) {
+    AudioIO::stop();
     if (viewer.fd() >= 0) stopStream();
     if ((int32_t)(millis() - enterAt) >= 0) {
       if (!otaEnterFactory()) Serial.println("[CAM] Cannot select BOOT");
@@ -305,6 +309,7 @@ void loop() {
       if (MDNS.begin(network.mdnsName)) MDNS.addService("http", "tcp", OTA_HTTP_PORT);
       Serial.printf("[CAM] http://%s:%d/\n", WiFi.localIP().toString().c_str(), OTA_HTTP_PORT);
     } else if (!connected && online) {
+      AudioIO::stop();
       stopStream();
       MDNS.end();
       server.stop();
