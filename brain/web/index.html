@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WheelRobot · 轮足机器人控制台</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/app.css">
+<script defer src="/app.js"></script>
+</head>
+<body>
+<header><nav>
+<div class="brand"><svg viewBox="0 0 42 42" width="40" height="40" fill="none" stroke="white" stroke-width="3.2" stroke-linecap="round">
+<rect width="42" height="42" fill="#087e75" rx="13" stroke="none"/>
+<rect x="9" y="12" width="24" height="17" rx="7"/><path d="M17 19v3m8-3v3M21 12V8M7 25v6m28-6v6"/></svg>
+<div>WheelRobot<small>轮足机器人控制台</small></div></div>
+<div class="nodes"><span id="robotNode">主板连接中</span><span id="cameraNode">相机连接中</span></div>
+<button id="settings" title="连接设置"><i data-icon="Settings2"></i><b>连接设置</b></button>
+</nav></header>
+<main>
+<section class="video">
+<div class="title"><h2><i data-icon="Video"></i>实时画面</h2><span id="camInfo" class="muted"></span>
+<button id="shot" disabled><i data-icon="Camera"></i>拍照</button></div>
+<div id="stage">
+<canvas id="screen" width="320" height="240"></canvas>
+<div id="overlay">等待摄像头连接</div>
+<div class="hud"><span id="feed">待连接</span><span id="stats"></span></div>
+<div class="controls"><button id="pause" title="暂停预览"><i data-icon="Pause"></i></button><span id="pixels"></span><button id="full" title="全屏"><i data-icon="Maximize"></i></button></div>
+</div>
+<div class="options">
+<label>分辨率<select id="size"><option value="160">160 × 120</option><option value="320" selected>320 × 240</option><option value="640">640 × 480</option><option value="800">800 × 600</option></select></label>
+<label>传输方式<select id="mode"><option value="stream">MJPEG 连续流</option><option value="single">JPEG 逐帧</option></select></label>
+<label>JPEG 画质<select id="quality"><option value="12">清晰</option><option value="22" selected>均衡</option><option value="34">省流</option></select></label>
+</div>
+</section>
+<section class="telemetry">
+<div class="title"><h2><i data-icon="Activity"></i>机器人状态</h2><span id="balance" class="tag">等待连接</span>
+<button id="csv" disabled title="导出最近 30 秒的遥测数据"><i data-icon="Download"></i>导出 CSV</button></div>
+<div class="details">
+<span><i data-icon="BatteryFull" id="batteryIcon"></i><b id="battery">—</b></span>
+<span><i data-icon="Wifi"></i><b id="wifi">—</b></span>
+<span title="主板运行时间"><i data-icon="Clock3"></i><b id="uptime">—</b></span>
+</div>
+<div class="metrics">
+<button data-key="angle" aria-pressed="true"><span>车身倾角</span><strong>—</strong> °</button>
+<button data-key="speed" aria-pressed="false"><span>轮速</span><strong>—</strong> rad/s</button>
+<button data-key="yaw_angle" aria-pressed="false" title="IMU 积分角，不代表绝对朝向"><span>偏航角</span><strong>—</strong> °</button>
+</div>
+<canvas id="chart" aria-label="最近 30 秒遥测曲线"></canvas>
+<div class="chartFoot"><span id="series">车身倾角 (°)</span><span id="samples">等待采样</span><span>最近 30 秒</span></div>
+</section>
+<section class="audio">
+<div class="title"><h2><i data-icon="AudioLines"></i>语音与音频</h2><span id="sound" class="muted" role="status">喇叭空闲</span>
+<button id="stop" disabled><i data-icon="Square"></i>停止</button></div>
+<div class="mic">
+<button id="listen" aria-pressed="false" disabled><i data-icon="Headphones"></i><b>开始监听</b></button>
+<select aria-label="麦克风声道" id="side"><option value="left">左声道</option><option value="right">右声道</option></select>
+<i data-icon="Mic"></i><div class="meter" title="麦克风电平"><div id="level"></div></div>
+</div>
+<div class="speech"><textarea rows="2" id="words" maxlength="160" placeholder="输入要让机器人朗读的文字…" aria-label="朗读文字"></textarea>
+<button id="say" class="primary" disabled><i data-icon="Send"></i>朗读</button></div>
+<div class="actions">
+<label title="下次播放音量"><i data-icon="Volume2"></i><input id="volume" type="range" min="0" max="100" value="50" aria-label="喇叭音量"><output id="vol">50%</output></label>
+<button id="tone" disabled>提示音</button>
+<button id="file" disabled title="选择后立即播放前 5 秒"><i data-icon="FolderOpen"></i>播放文件</button>
+<input type="file" hidden accept="audio/*" id="clip">
+</div>
+</section>
+</main>
+<dialog id="dialog">
+<div class="title"><h2><i data-icon="Cable"></i>设备连接</h2><button id="close" title="关闭"><i data-icon="X"></i></button></div>
+<form id="connection">
+<label>机器人主板 · HTTP 80<input required id="robotHost" spellcheck="false"></label>
+<div id="robotDetail"></div>
+<label>摄像头 · HTTP 8081<input required id="cameraHost" spellcheck="false"></label>
+<div id="cameraDetail"></div>
+<p>填写设备的局域网 IPv4 地址或默认 .local 名称，无需端口。重新连接会中断预览和监听。</p>
+<div class="actions"><button type="button" id="defaults">默认地址</button><button type="button" id="config"><i data-icon="Download"></i>主板参数</button>
+<button class="primary"><i data-icon="RefreshCw"></i>重新连接</button></div>
+<div id="error" role="alert"></div>
+</form>
+</dialog>
+<div id="toast" role="status" hidden></div>
+</body></html>
