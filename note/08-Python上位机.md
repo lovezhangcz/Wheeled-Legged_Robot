@@ -1,5 +1,7 @@
 # Python 轮足机器人控制台
 
+> 本文对应 `4fbc289` 的直连版。常驻后台及客户端迁移见 [09 独立运行架构](09-独立运行架构与开发路线.md)，进度见 [开发接力](../HANDOFF.md)。现有 `brain.console` 是备用网页入口。
+
 ## Windows 桌面版
 
 在 Windows 电脑上双击仓库根目录的 `WheelRobot.cmd`。首次运行需要 Python 和 py 启动器，脚本会在仓库的 `.venv` 中安装 PySide6 Essentials 和 miniaudio，后续使用已有环境。已在 Windows、Python 3.14 验证。界面是独立的 Qt Widgets 窗口，直接连接两块设备，无需浏览器或本地 HTTP 服务。
