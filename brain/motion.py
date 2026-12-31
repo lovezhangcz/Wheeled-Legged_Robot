@@ -96,6 +96,8 @@ class MotionWindow(QDialog):
         self.backup = button("导出参数", "Download", self.export_config)
         self.backup.setToolTip("导出最近回读的主板运行配置，不包含未发送的编辑")
         panel, box = card("运动参数", "SlidersHorizontal", None, self.reload_btn, self.backup)
+        if self.host.client:
+            panel.setEnabled(False)
         columns.addWidget(panel, 1)
         self.tabs = QTabWidget()
         box.addWidget(self.tabs, 1)
@@ -207,6 +209,8 @@ class MotionWindow(QDialog):
         self.host.save("json", json.dumps(self.base, indent=2).encode())
 
     def reload(self):
+        if self.host.client:
+            return
         if self.base and self.dirty and QMessageBox.question(
                 self, "重新读取", "丢弃当前未发送的编辑并重新读取？",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
@@ -221,7 +225,7 @@ class MotionWindow(QDialog):
         self.host.start("motion", lambda _: tuning.read_config(addr))
 
     def submit(self, persist):
-        if not self.base or self.invalid or self.block or self.pending:
+        if self.host.client or not self.base or self.invalid or self.block or self.pending:
             return
         base, target, identity = self.base, self.target, self.identity
         title = "写入保存" if persist else "临时试调"
@@ -274,7 +278,7 @@ class MotionWindow(QDialog):
     def controls(self):
         loaded = self.base is not None and not self.pending
         writable = loaded and not self.block and not self.invalid
-        self.reload_btn.setEnabled(bool(self.active and not self.pending))
+        self.reload_btn.setEnabled(bool(not self.host.client and self.active and not self.pending))
         self.backup.setEnabled(loaded)
         self.tabs.setEnabled(loaded)
         self.undo.setEnabled(loaded and self.dirty)
@@ -304,7 +308,10 @@ class MotionWindow(QDialog):
             self.reset_device()
         if identity:
             self.identity = identity
-        if not active:
+        if self.host.client:
+            self.block = "后台只读模式  ·  仅显示运动曲线"
+            self.notice.setText("参数读取和试调暂未接入服务。")
+        elif not active:
             self.block = "遥测离线或超时，暂停发送"
         else:
             self.block = tuning.inhibit(s)
@@ -322,6 +329,6 @@ class MotionWindow(QDialog):
             trace.redraw()
         self.caption.setText(("已冻结" if self.freeze.isChecked() else "采样") + f"  ·  {len(self.samples)} 点")
         self.csv.setEnabled(bool(self.samples))
-        if self.auto_read and active and s.get("robot_ready"):
+        if not self.host.client and self.auto_read and active and s.get("robot_ready"):
             self.reload()
         self.controls()

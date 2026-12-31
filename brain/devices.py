@@ -2,6 +2,7 @@
 import array
 import base64
 import ipaddress
+import json
 from pathlib import Path
 import shutil
 import socket
@@ -31,40 +32,63 @@ def parse_host(value):
 
 
 class Device:
-    """Keep slow mDNS and offline devices out of the web and telemetry threads."""
-    def __init__(self, board, host):
+    """One polling worker per board. Legacy dashboards activate it on demand."""
+
+    MESSAGES = {"connecting": "正在连接", "timeout": "连接超时", "closed": "已关闭",
+                "unavailable": "连接失败，正在重试", "identity_mismatch": "设备身份不符",
+                "invalid_response": "设备响应无效"}
+
+    def __init__(self, board, host, *, continuous=False, clock=time.monotonic,
+                 request=api, resolve=socket.gethostbyname):
         self.board = board
         self.host = parse_host(host)
+        self.continuous = continuous
+        self.clock, self.request, self.resolve = clock, request, resolve
+        self.ttl = 5 if board == "robot" else 15
         self.lock = threading.Lock()
         self.wake = threading.Event()
+        self.closed = threading.Event()
         self.generation = 0
         self.state = {}
-        self.addr = None
-        self.last = 0
-        self.error = "正在连接"
-        self.demand = 0
-        self.closed = threading.Event()
+        self.board_status = {}
+        self.addr = self.last = self.demand = None
+        self.error = "connecting"
+        self.last_sample = None
+        self.checked = None
+        self.failures = 0
+
+    def _disconnect(self, reason):
+        if self.addr:
+            self.generation += 1
+        self.addr = self.checked = None
+        self.state = {}
+        self.board_status = {}
+        self.error = reason
 
     def reset(self, host):
+        host = parse_host(host)
         with self.lock:
-            self.host = parse_host(host)
-            self.generation += 1
-            self.addr = None
-            self.state = {}
-            self.last = 0
-            self.error = "正在连接"
+            self.host = host
+            if not self.addr:
+                self.generation += 1
+            self._disconnect("connecting")
+            self.last = self.last_sample = None
+            self.failures = 0
             self.wake.set()
 
     def snapshot(self):
         with self.lock:
-            if not self.demand or time.monotonic() - self.demand > 10:
-                self.wake.set()
-            self.demand = time.monotonic()
-            age = self.demand - self.last
-            live = bool(self.addr and age < (5 if self.board == "robot" else 15))
+            now = self.clock()
+            if not self.continuous:
+                if self.demand is None or now - self.demand > 10:
+                    self.wake.set()
+                self.demand = now
+            age = None if self.last is None else now - self.last
+            live = bool(self.addr and age is not None and age < self.ttl)
+            error = None if live else self.error or "timeout"
             return dict(host=self.host, addr=self.addr, live=live, status=self.state if live else {},
-                        age=round(age, 2) if self.last else None,
-                        message="" if live else self.error or "连接超时")
+                        generation=self.generation, age=age, error=error,
+                        message=self.MESSAGES.get(error, ""))
 
     def app(self):
         device = self.snapshot()
@@ -73,58 +97,121 @@ class Device:
         return device["addr"]
 
     def close(self):
-        self.closed.set()
-        self.wake.set()
+        with self.lock:
+            self.closed.set()
+            self._disconnect("closed")
+            self.wake.set()
 
     def run(self):
-        checked = 0
-        failures = 0
         while not self.closed.is_set():
             self.wake.clear()
-            with self.lock:
-                gen, host, addr, state = self.generation, self.host, self.addr, self.state
-            if time.monotonic() - self.demand > 10:
-                self.wake.wait(.5)
-                continue
-            robot = self.board == "robot"
-            interval = .2 if robot else 4
-            try:
-                if not addr or time.monotonic() - checked > (12 if robot else 3):
-                    if not addr:
-                        addr = endpoint(parse_host(socket.gethostbyname(host)), self.board)
-                    try:
-                        state = api(addr, None, None, "/api/status", timeout=3)
-                    except RobotError:
-                        state = api(addr, None, None, "/api/health", timeout=2)
-                    check_board(state, self.board)
-                    if state.get("role") not in ("app", "boot"):
-                        raise ValueError("设备角色不符")
-                    if robot and state["role"] == "app" and "robot_ready" not in state:
-                        raise ValueError("主板身份不符")
-                    checked = time.monotonic()
-                if robot and state["role"] == "app":
-                    sample = api(addr, None, None, "/api/telemetry", timeout=2)
-                    if "t_ms" in sample:
-                        state = {**state, **sample, "robot_ready": True, "uptime_ms": sample["t_ms"]}
-                    else:
-                        state = {**state, "robot_ready": False, "balancing": False}
-                        state.pop("t_ms", None)
-                        interval = 1
-                elif state["role"] == "boot":
-                    interval, checked = 2, 0
-                with self.lock:
-                    if self.generation == gen:
-                        self.addr, self.state = addr, state
-                        self.last, self.error = time.monotonic(), ""
-                failures = 0
-            except (OSError, ValueError, RobotError, RuntimeError, TypeError, AttributeError) as exc:
-                failures += 1
-                with self.lock:
-                    if self.generation == gen and (not self.addr or failures >= 2 or isinstance(exc, (ValueError, RuntimeError))):
-                        self.addr = None
-                        self.error = "设备身份不符" if isinstance(exc, (ValueError, RuntimeError)) else "连接失败，正在重试"
+            delay = self.poll()
+            self.wake.wait(delay)
+
+    def _read(self, addr, path, generation, timeout):
+        if self.closed.is_set() or self.generation != generation:
+            raise InterruptedError()
+        data = self.request(addr, None, None, path, timeout=timeout)
+        if not isinstance(data, dict):
+            raise ValueError("invalid response")
+        # Reject non-finite numbers before they can break JSON for both devices.
+        json.dumps(data, ensure_ascii=False, allow_nan=False).encode()
+        return data
+
+    def _status(self, addr, gen):
+        try:
+            state = self._read(addr, "/api/status", gen, 3)
+        except RobotError:
+            # BOOT protects /api/status. Its public identity endpoint needs no password.
+            state = self._read(addr, "/api/health", gen, 2)
+            if state.get("role") != "boot" or state.get("ok") is not True:
+                raise ValueError("invalid health")
+        check_board(state, self.board)
+        if state.get("role") not in ("app", "boot"):
+            raise RuntimeError("unknown device role")
+        if state["role"] == "app" and type(state.get(self.board + "_ready")) is not bool:
+            raise RuntimeError("missing application identity")
+        return state
+
+    def _sample(self, addr, gen, status, previous, checked):
+        sample = self._read(addr, "/api/telemetry", gen, 2)
+        if sample.get("ok") is False and sample.get("error") == "robot not ready":
+            # Never carry sensor fields over from an earlier ready state.
+            if status["robot_ready"]:
+                status = self._status(addr, gen)
+            if status["role"] == "app":
+                status = {**status, "robot_ready": False, "balancing": False}
+            return status, status, None, 1
+        check_board(sample, self.board)
+        if sample.get("role") != "app" or type(sample.get("t_ms")) is not int:
+            raise ValueError("invalid telemetry")
+        if sample["t_ms"] < previous.get("t_ms", 0):
+            status = self._status(addr, gen)
+            if status["role"] != "app":
+                raise ValueError("role changed during poll")
+            checked = self.clock()
+        state = {**status, **sample, "robot_ready": True, "uptime_ms": sample["t_ms"]}
+        return state, status, checked, .2
+
+    def poll(self):
+        """One cycle, returning the delay until the next. Never hold the lock during I/O."""
+        with self.lock:
+            now = self.clock()
+            if self.closed.is_set():
+                return 0
+            if not self.continuous and (self.demand is None or now - self.demand > 10):
+                return .5
+            if self.last is not None and now - self.last >= self.ttl and self.addr:
+                self._disconnect("timeout")
+            gen, host, addr = self.generation, self.host, self.addr
+            previous, status, checked = self.state, self.board_status, self.checked
+
+        robot = self.board == "robot"
+        interval = 4
+        try:
+            if not addr:
+                addr = endpoint(parse_host(self.resolve(host)), self.board)
+            if not robot or checked is None or now - checked >= 12:
+                status = self._status(addr, gen)
+                checked = self.clock() if status["role"] == "app" else None
+            state = status
+            if state["role"] == "boot":
                 interval = 2
-            self.wake.wait(interval)
+            elif robot:
+                state, status, checked, interval = self._sample(addr, gen, status, previous, checked)
+            uptime = state.get("uptime_ms")
+            if uptime is not None and (type(uptime) is not int or uptime < 0):
+                raise ValueError("invalid uptime")
+        except (OSError, ValueError, RobotError, RuntimeError, TypeError, RecursionError) as exc:
+            reason = ("identity_mismatch" if isinstance(exc, RuntimeError) else
+                      "unavailable" if isinstance(exc, (OSError, RobotError)) else "invalid_response")
+            with self.lock:
+                if gen == self.generation and not self.closed.is_set():
+                    self.failures += 1
+                    if self.continuous or not self.addr or self.failures >= 2 or reason != "unavailable":
+                        self._disconnect(reason)
+            return 2
+
+        with self.lock:
+            if self.closed.is_set() or gen != self.generation:
+                return 0
+            received = self.clock()
+            if received - now >= self.ttl:
+                self._disconnect("timeout")
+                return 2
+            changed = previous and any(previous.get(k) != state.get(k) for k in ("role", "boot_id", "sha256"))
+            old_time = previous.get("uptime_ms")
+            stamp = (state["role"], state.get("sha256"), state.get("boot_id"), uptime)
+            if uptime is not None and stamp == self.last_sample:
+                # Even an expired or disconnected source must produce a new sample.
+                return interval
+            if changed or (old_time is not None and uptime is not None and uptime < old_time):
+                self.generation += 1
+            self.last_sample = stamp
+            self.board_status = status
+            self.addr, self.state, self.checked = addr, state, checked
+            self.last, self.error, self.failures = received, None, 0
+        return interval
 
 
 def media_path(path, params):

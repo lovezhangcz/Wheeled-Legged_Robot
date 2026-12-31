@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFileDialog, QF
 
 from tools.robot_loop import api
 from . import media
+from .client import Client
 from .devices import Device, parse_host
 from .motion import MotionWindow
 from .widgets import STYLE, Chart, Metric, Preview, button, card, icon, label, picture, row
@@ -36,16 +37,19 @@ def combo(options, index=0):
 
 
 class Dashboard(QMainWindow):
-    def __init__(self, robot, camera):
+    def __init__(self, robot, camera, *, client=None):
         super().__init__()
         self.setWindowTitle("WheelRobot  ·  轮足机器人控制台")
         self.setWindowIcon(icon("Logo", "white"))
         self.setStyleSheet(STYLE)
         self.robot, self.camera = robot, camera
+        self.client = client
+        self.previous = {}
         self.jobs = {}
         self.events = SimpleQueue()
         self.frame = None
         self.jpeg = None
+        self.last_image_at = 0
         self.retry_at = 0
         self.paused = False
         self.full = False
@@ -62,9 +66,13 @@ class Dashboard(QMainWindow):
         header = QVBoxLayout(self.header)
         header.setContentsMargins(21, 11, 21, 11)
         self.nodes = [label() for _ in range(2)]
+        self.connection = button("连接设置", "Settings2", self.settings)
+        if client:
+            self.connection.setEnabled(False)
+            self.connection.setToolTip("通过 RobotBrain 启动参数设置设备地址")
         row(header, picture("Logo", 38, "white"), label("WheelRobot", "brand"),
             label("轮足机器人控制台"), None, *self.nodes,
-            button("运动调试", "Gauge", self.open_motion, True), button("连接设置", "Settings2", self.settings))
+            button("运动调试", "Gauge", self.open_motion, True), self.connection)
         layout.addWidget(self.header)
         self.grid = QGridLayout()
         self.grid.setSpacing(15)
@@ -76,6 +84,9 @@ class Dashboard(QMainWindow):
         self.build_video()
         self.build_robot()
         self.build_audio()
+        if client:
+            self.bottom.setEnabled(False)
+            self.setWindowTitle("WheelRobot  ·  RobotBrain 只读客户端")
         QShortcut("Esc", self, activated=lambda: self.full and self.fullscreen())
         QShortcut("F11", self, activated=self.fullscreen)
         self.timer = QTimer(self, timeout=self.tick)
@@ -196,7 +207,26 @@ class Dashboard(QMainWindow):
         self.csv_btn.setEnabled(bool(self.chart.rows))
 
     def refresh(self):
-        robot, camera = self.robot.snapshot(), self.camera.snapshot()
+        if self.client:
+            snapshots = self.client.snapshots()
+            robot, camera = snapshots["robot"], snapshots["camera"]
+            for name, board in (("robot", robot), ("camera", camera)):
+                key = board["generation"] if board["live"] else None
+                if key != self.previous.get(name):
+                    self.previous[name] = key
+                    if name == "camera":
+                        self.restart_video()
+                    else:
+                        self.chart.rows.clear()
+                        if self.motion:
+                            self.motion.reset_device()
+            self.connection.setText("后台只读" if snapshots["connected"] else "后台离线")
+            shared = snapshots["viewers"] > 1
+            for field in (self.size_box, self.mode, self.quality):
+                field.setEnabled(not shared)
+                field.setToolTip("多个窗口共享视频，暂停其他预览后可换档" if shared else "")
+        else:
+            robot, camera = self.robot.snapshot(), self.camera.snapshot()
         for w, device, name in zip(self.nodes, (robot, camera), ("主板", "相机")):
             online = device["live"]
             w.setText("●  " + name + ("在线   " if online else "离线   "))
@@ -206,19 +236,22 @@ class Dashboard(QMainWindow):
         if self.motion and self.motion.isVisible():
             self.motion.refresh()
         s = camera["status"]
-        self.address.setText(camera["addr"] or "")
-        self.audio_ready = "audio" in s and s.get("role") == "app"
+        self.address.setText("共享预览" if self.client and shared else camera["addr"] or "")
+        self.audio_ready = self.client is None and "audio" in s and s.get("role") == "app"
         self.audio_controls()
         if not self.audio_ready:
             self.end_mic()
             self.cancel("play")
-            self.sound.setText("音频未连接")
+            self.sound.setText("服务模式暂不支持音频" if self.client else "音频未连接")
         elif "play" not in self.jobs:
             self.sound.setText("音频异常" if s["audio"].get("error") else
                                "喇叭播放中" if s["audio"].get("playing") else "喇叭空闲")
         if not s.get("camera_ready") or self.paused or self.isMinimized():
             self.cancel("video")
-            self.blank("预览已暂停" if self.paused or self.isMinimized() else "等待摄像头连接")
+            message = "等待摄像头连接"
+            if self.client and not snapshots["connected"]:
+                message = "等待 RobotBrain  ·  请先运行 py -m brain.service"
+            self.blank("预览已暂停" if self.paused or self.isMinimized() else message)
         elif "video" not in self.jobs and time.monotonic() >= self.retry_at:
             for i in (2, 3):
                 self.size_box.model().item(i).setEnabled(bool(s.get("psram")))
@@ -227,8 +260,13 @@ class Dashboard(QMainWindow):
             settings = (self.size_box.currentText().split()[0], self.mode.currentIndex() == 0,
                         ("12", "22", "34")[self.quality.currentIndex()])
             self.blank("正在连接视频流…")
-            self.start("video", lambda token: media.video(camera["addr"], settings, token,
-                       lambda data, stats: self.receive(token, data, stats)))
+            if self.client:
+                self.start("video", lambda token: self.client.video(camera["generation"], settings, token,
+                           lambda data, stats: self.receive(token, data, stats),
+                           lambda actual: self.events.put(("settings", token, actual, None))))
+            else:
+                self.start("video", lambda token: media.video(camera["addr"], settings, token,
+                           lambda data, stats: self.receive(token, data, stats)))
 
     def start(self, name, fn):
         self.cancel(name)
@@ -249,27 +287,42 @@ class Dashboard(QMainWindow):
         token = self.jobs.pop(name, None)
         if token:
             token.set()
+            if name == "video" and self.client:
+                self.client.stop_video()
 
     def receive(self, token, data, stats):
         if not token.is_set():
-            self.frame = (token, data, stats)
+            self.frame = (token, data, stats, time.monotonic())
 
     def tick(self):
         # Coalesce frames so a slow paint never builds up a video queue.
         frame = self.frame
-        if frame and frame[0] is self.jobs.get("video") and self.jpeg is not frame[1]:
+        now = time.monotonic()
+        if (frame and frame[0] is self.jobs.get("video") and self.jpeg is not frame[1]
+                and now - frame[3] < 2):
             image = QImage.fromData(frame[1], "JPEG")
             if not image.isNull():
                 self.preview.image = image
                 self.preview.message = ""
-                self.jpeg, self.preview.stats = frame[1:]
+                self.jpeg, self.preview.stats, self.last_image_at = frame[1:]
                 self.preview.update()
                 self.shot.setEnabled(True)
+        if self.jpeg and now - self.last_image_at >= 2:
+            self.blank("视频更新超时，等待新画面…")
         while True:
             try:
                 name, token, result, error = self.events.get_nowait()
             except Empty:
                 break
+            if name == "settings":
+                if token is self.jobs.get("video"):
+                    indices = (("160", "320", "640", "800").index(result[0]),
+                               0 if result[1] else 1, ("12", "22", "34").index(result[2]))
+                    for field, index in zip((self.size_box, self.mode, self.quality), indices):
+                        field.blockSignals(True)
+                        field.setCurrentIndex(index)
+                        field.blockSignals(False)
+                continue
             if name in ("level", "progress"):
                 if token is self.jobs.get("mic"):
                     self.meter.setValue(result)
@@ -388,6 +441,8 @@ class Dashboard(QMainWindow):
         self.audio_controls()
 
     def stop_audio(self):
+        if self.client:
+            return
         self.end_mic()
         self.cancel("play")
         addr = self.audio_addr()
@@ -431,6 +486,8 @@ class Dashboard(QMainWindow):
         self.motion.activateWindow()
 
     def settings(self):
+        if self.client:
+            return
         dialog = QDialog(self)
         dialog.setWindowTitle("设备连接")
         dialog.setMinimumWidth(440)
@@ -488,24 +545,36 @@ class Dashboard(QMainWindow):
             self.cancel(name)
         if self.mic_thread:
             self.mic_thread.join(timeout=.4)
-        self.robot.close()
-        self.camera.close()
+        if self.client:
+            self.client.close()
+        else:
+            self.robot.close()
+            self.camera.close()
         super().closeEvent(event)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--robot", default=os.environ.get("ROBOT_HOST", "wheelrobot.local"))
-    parser.add_argument("--camera", default=os.environ.get("CAMERA_HOST", "wheelcam.local"))
+    parser.add_argument("--robot")
+    parser.add_argument("--camera")
+    parser.add_argument("--service", action="store_true", help="只连接本机 RobotBrain 服务")
     parser.add_argument("--motion", action="store_true", help="启动时打开运动调试子窗口")
     args = parser.parse_args()
+    if args.service and (args.robot or args.camera):
+        parser.error("请在 brain.service 启动时指定设备地址")
     app = QApplication(sys.argv[:1])
     app.setStyle("Fusion")
     app.styleHints().setColorScheme(Qt.ColorScheme.Light)
-    devices = [Device("robot", args.robot), Device("camera", args.camera)]
-    for dev in devices:
-        threading.Thread(target=dev.run, daemon=True).start()
-    window = Dashboard(*devices)
+    client = Client() if args.service else None
+    if client:
+        client.start()
+        devices = client.boards
+    else:
+        devices = [Device("robot", args.robot or os.environ.get("ROBOT_HOST", "wheelrobot.local")),
+                   Device("camera", args.camera or os.environ.get("CAMERA_HOST", "wheelcam.local"))]
+        for dev in devices:
+            threading.Thread(target=dev.run, daemon=True).start()
+    window = Dashboard(*devices, client=client)
     window.show()
     if args.motion:
         window.open_motion()

@@ -6,13 +6,15 @@
 
 ## 现在可以用什么
 
-目前能使用两块板各自的 BLE 配网和 BLE / 局域网升级、主板自平衡和原厂控制、相机音视频、Python 控制台及运动调试。桌面版和备用网页版仍各自直连设备，请一次只开一个。常驻后台、电脑控制行驶、建图导航和云端推理尚未实现。
+目前能使用两块板各自的 BLE 配网和 BLE / 局域网升级、主板自平衡和原厂控制、相机音视频、Python 控制台及运动调试。P1.2 支持多个桌面窗口通过 [RobotBrain 只读后台](brain/service.py) 共享双板状态和相机视频。电脑控制行驶、建图导航和云端推理尚未实现。
 
 在 Windows 的仓库根目录双击 [WheelRobot.cmd](WheelRobot.cmd)，或在已装好依赖的环境中运行以下命令。
 
 ```powershell
 .\.venv\Scripts\python.exe -m brain.desktop
 ```
+
+使用共享预览时，先关闭直连桌面和备用网页服务。在仓库根执行 `py -m brain.service`，再在另一个终端执行 `.\.venv\Scripts\python.exe -m brain.desktop --service`。关窗后后台继续轮询，按 Ctrl+C 退出后台。音频和调参目前仅在直连模式可用。详见 [08 操作手册](note/08-Python上位机.md)。
 
 正式主板上电会短暂转轮校准，满足扶正条件会接管平衡。进入 BOOT 会失去支撑。首次操作先读 [运动与安全](note/05-运动控制与平衡实测.md)。阅读文档、运行离线测试均无需给车通电。
 
